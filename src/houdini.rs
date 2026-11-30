@@ -108,6 +108,59 @@ pub fn uncovered_aborts(output: &str) -> Vec<((String, String), String)> {
     out
 }
 
+/// Ghost variables a spec has to declare. A target that reaches, say, `transfer::transfer_impl` runs the prover's spec
+/// for it, which writes ghost globals; the prover then wants the spec that calls it to declare them too, and says
+/// "undeclared global variable transfer_spec::SpecTransferAddress", quoting the library line that declares it
+/// (`ghost::declare_global_mut<SpecTransferAddress, address>()`) and pointing at the spec that needs it. Returns
+/// (spec function, declaration statement), e.g. ("hire", "prover::ghost::declare_global_mut<specs::transfer_spec::
+/// SpecTransferAddress, address>();").
+pub fn missing_ghosts(output: &str, files: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut block: Option<(String, Option<String>, Option<String>)> = None; // (ghost, library file, declare call)
+    let mut library_next = false;
+    for line in output.lines() {
+        let line = strip_ansi(line);
+        if line.starts_with("error") {
+            block = line.split("undeclared global variable ").nth(1).map(|g| (g.trim().trim_end_matches(':').to_string(), None, None));
+            library_next = block.is_some();
+            continue;
+        }
+        let Some((ghost, lib, call)) = block.as_mut() else { continue };
+        if let Some(loc) = line.split("┌─").nth(1).map(str::trim) {
+            let path = loc.rsplitn(3, ':').nth(2).unwrap_or(loc).trim_start_matches("./").to_string();
+            if library_next {
+                *lib = Some(path);
+                library_next = false;
+                continue;
+            }
+            // The second location is in the spec file: name the enclosing spec function.
+            let lineno = loc.rsplitn(3, ':').nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+            let Some((_, src)) = files.iter().find(|(p, _)| path.ends_with(p.as_str())) else { continue };
+            let lines: Vec<&str> = src.lines().collect();
+            let func = (0..lineno.min(lines.len())).rev().find_map(|i| lines[i].trim_start().strip_prefix("fun ").and_then(|r| r.split("_spec").next()).map(str::to_string));
+            let (Some(func), Some(lib), Some(call)) = (func, lib.clone(), call.clone()) else { continue };
+            // `ghost::declare_global_mut<SpecTransferAddress, address>()` → its function and value type, with the ghost's
+            // full path from the library module's `module specs::transfer_spec;` line.
+            let Some((fun, args)) = call.split_once('<') else { continue };
+            let fun = fun.rsplit("::").next().unwrap_or(fun).trim();
+            let ty = args.split_once(',').map(|(_, t)| t.trim().trim_end_matches(|c| c == ')' || c == ';' || c == '>' || c == '(').trim().to_string()).unwrap_or_default();
+            let module_path = std::fs::read_to_string(&lib).ok().and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("module ").map(|m| m.trim_end_matches(';').trim().to_string())));
+            let (Some(module_path), false) = (module_path, ty.is_empty()) else { continue };
+            let name = ghost.rsplit("::").next().unwrap_or(ghost);
+            let decl = format!("prover::ghost::{fun}<{module_path}::{name}, {ty}>();");
+            if !out.contains(&(func.clone(), decl.clone())) {
+                out.push((func, decl));
+            }
+            block = None;
+        } else if let Some(code) = line.split('│').nth(1) {
+            if code.contains("declare_global") && call.is_none() {
+                *call = Some(code.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -147,6 +200,8 @@ pub fn run(
 ) -> Result<Outcome, String> {
     let mut verdicts: BTreeMap<usize, Verdict> = BTreeMap::new();
     let mut round = 0;
+    // Ghost declarations the prover asked for, by spec function; a round that adds any is rerun before judging.
+    let mut ghosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     // Phase 1: postconditions.
     loop {
@@ -155,9 +210,12 @@ pub fn run(
             break;
         }
         round += 1;
-        let files = package_files(pkg, package_path, set, &|c| alive.contains(&c.id), &|_, _| false);
+        let files = package_files(pkg, package_path, set, &|c| alive.contains(&c.id), &|_, _| false, &|_, f| ghosts.get(f).cloned().unwrap_or_default());
         write_files(specs_dir, &files)?;
         let (ok, output) = prove(specs_dir)?;
+        if learn_ghosts(&mut ghosts, &output, &files, log) {
+            continue;
+        }
         let blamed = blamed(&output, &files);
         log(&format!("round {round} (postconditions): {} candidates, {} blamed", alive.len(), blamed.iter().map(|b| b.0).collect::<BTreeSet<_>>().len()));
         if ok && blamed.is_empty() {
@@ -191,9 +249,12 @@ pub fn run(
         round += 1;
         let keep = |c: &Candidate| proven.contains(&c.id) || alive.contains(&c.id);
         let is_checked = |m: &str, f: &str| checked.contains(&(m.to_string(), f.to_string()));
-        let files = package_files(pkg, package_path, set, &keep, &is_checked);
+        let files = package_files(pkg, package_path, set, &keep, &is_checked, &|_, f| ghosts.get(f).cloned().unwrap_or_default());
         write_files(specs_dir, &files)?;
         let (ok, output) = prove(specs_dir)?;
+        if learn_ghosts(&mut ghosts, &output, &files, log) {
+            continue;
+        }
         let blamed = blamed(&output, &files);
         let uncovered = uncovered_aborts(&output);
         log(&format!("round {round} (abort conditions): {} candidates, {} blamed, {} functions with an uncovered abort", alive.len(), blamed.len(), uncovered.len()));
@@ -235,12 +296,17 @@ pub fn run(
         if others == 0 {
             continue; // the last condition of a function that does abort can't be redundant
         }
-        round += 1;
         let keep = |k: &Candidate| k.id != c.id && verdicts.get(&k.id) == Some(&Verdict::Proven);
         let is_checked = |m: &str, f: &str| described.contains(&(m.to_string(), f.to_string()));
-        let files = package_files(pkg, package_path, set, &keep, &is_checked);
-        write_files(specs_dir, &files)?;
-        let (ok, output) = prove(specs_dir)?;
+        let (ok, output, files) = loop {
+            round += 1;
+            let files = package_files(pkg, package_path, set, &keep, &is_checked, &|_, f| ghosts.get(f).cloned().unwrap_or_default());
+            write_files(specs_dir, &files)?;
+            let (ok, output) = prove(specs_dir)?;
+            if !learn_ghosts(&mut ghosts, &output, &files, log) {
+                break (ok, output, files);
+            }
+        };
         let still = ok && blamed(&output, &files).is_empty() && !uncovered_aborts(&output).iter().any(|(f, _)| *f == fn_key);
         log(&format!("round {round} (minimizing): goliath#{} {}", c.id, if still { "is implied by the others" } else { "is needed" }));
         if still {
@@ -250,7 +316,7 @@ pub fn run(
     // Leave the spec package as the final, minimal set.
     let keep = |k: &Candidate| verdicts.get(&k.id) == Some(&Verdict::Proven);
     let is_checked = |m: &str, f: &str| described.contains(&(m.to_string(), f.to_string()));
-    write_files(specs_dir, &package_files(pkg, package_path, set, &keep, &is_checked))?;
+    write_files(specs_dir, &package_files(pkg, package_path, set, &keep, &is_checked, &|_, f| ghosts.get(f).cloned().unwrap_or_default()))?;
 
     let verdicts = set
         .candidates
@@ -258,6 +324,20 @@ pub fn run(
         .map(|c| (c.clone(), verdicts.get(&c.id).cloned().unwrap_or(if c.kind == Kind::Asserts { Verdict::Unchecked } else { Verdict::Proven })))
         .collect();
     Ok(Outcome { verdicts, aborts })
+}
+
+/// Adds the ghost declarations a run asked for; true when there were new ones (the round should be rerun).
+fn learn_ghosts(ghosts: &mut BTreeMap<String, Vec<String>>, output: &str, files: &[(String, String)], log: &mut dyn FnMut(&str)) -> bool {
+    let mut added = false;
+    for (func, decl) in missing_ghosts(output, files) {
+        let list = ghosts.entry(func.clone()).or_default();
+        if !list.contains(&decl) {
+            log(&format!("{func}_spec declares a ghost the prover's library writes: {decl}"));
+            list.push(decl);
+            added = true;
+        }
+    }
+    added
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -308,6 +388,20 @@ mod tests {
     fn lines_without_a_tag_blame_nothing() {
         let files = vec![("sources/vault_specs.move".to_string(), "a\nb\nc\nd".to_string())];
         assert!(blamed(OUTPUT, &files).is_empty());
+    }
+
+    #[test]
+    fn learns_a_ghost_declaration_from_the_prover_error() {
+        let dir = std::env::temp_dir().join("goliath_ghost_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join("transfer.move");
+        std::fs::write(&lib, "module specs::transfer_spec;\n").unwrap();
+        let out = format!(
+            "error[E0011]: undeclared global variable transfer_spec::SpecTransferAddress:\n    ┌─ {}:26:5\n    │\n 26 │     ghost::declare_global_mut<SpecTransferAddress, address>();\n    │     ^^^^\n    ┌─ ./sources/pass_specs.move:3:1\n",
+            lib.display()
+        );
+        let files = vec![("sources/pass_specs.move".to_string(), "#[mode(spec)]\nfun hire_spec<Q>(x: u64) {\n    let r = 1;\n}".to_string())];
+        assert_eq!(missing_ghosts(&out, &files), vec![("hire".to_string(), "prover::ghost::declare_global_mut<specs::transfer_spec::SpecTransferAddress, address>();".to_string())]);
     }
 
     #[test]

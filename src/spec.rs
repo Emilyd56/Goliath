@@ -239,7 +239,15 @@ fn render(i: &Invariant, f: &Function, pkg: &Package, tys: &BTreeMap<String, Str
 /// A function for which `checks_aborts(module, function)` is true gets its `asserts` and no `ignore_abort`, so the
 /// prover checks that it aborts exactly when one of them is false; otherwise it keeps `ignore_abort` and only its
 /// `ensures`.
-pub fn package_files(pkg: &Package, package_path: &str, set: &SpecSet, keep: &dyn Fn(&Candidate) -> bool, checks_aborts: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+/// `prelude(module, function)` gives statements to open a spec with (ghost declarations the prover asked for).
+pub fn package_files(
+    pkg: &Package,
+    package_path: &str,
+    set: &SpecSet,
+    keep: &dyn Fn(&Candidate) -> bool,
+    checks_aborts: &dyn Fn(&str, &str) -> bool,
+    prelude: &dyn Fn(&str, &str) -> Vec<String>,
+) -> Vec<(String, String)> {
     let specs = format!("{}_specs", pkg.name);
     let toml = format!("[package]\nname = \"{specs}\"\nedition = \"2024\"\n\n[dependencies]\n{} = {{ local = \"{package_path}\" }}\n\n[addresses]\n{specs} = \"0x0\"\n", pkg.name);
     let mut files = vec![("Move.toml".to_string(), toml)];
@@ -253,7 +261,12 @@ pub fn package_files(pkg: &Package, package_path: &str, set: &SpecSet, keep: &dy
         // Filled in below with the prover functions this file uses (an unused import fails the build).
         s.push_str("use prover::prover::{__IMPORTS__};\n");
         let structs = pkg.structs.get(module).cloned().unwrap_or_default();
-        let _ = writeln!(s, "use {}::{}::{{Self{}}};\n", pkg.name, module, structs.iter().map(|t| format!(", {t}")).collect::<String>());
+        let _ = writeln!(s, "use {}::{}::{{Self{}}};", pkg.name, module, structs.iter().map(|t| format!(", {t}")).collect::<String>());
+        // The module's own imports, so the types in its signatures (HireTree, Balance<T>, Clock...) resolve here too.
+        for u in pkg.uses.get(module).into_iter().flatten() {
+            let _ = writeln!(s, "{u}");
+        }
+        s.push('\n');
         let mut by_fn: BTreeMap<&str, Vec<&Candidate>> = BTreeMap::new();
         for c in cands {
             by_fn.entry(&c.function).or_default().push(c);
@@ -271,6 +284,9 @@ pub fn package_files(pkg: &Package, package_path: &str, set: &SpecSet, keep: &dy
             let flags = if aborts { "prove" } else { "prove, ignore_abort" };
             let _ = writeln!(s, "#[mode(spec), ext(spec({flags}, target = {}::{}::{}))]", pkg.name, module, fname);
             let _ = writeln!(s, "fun {fname}_spec{}({params}){ret} {{", f.type_params);
+            for p in prelude(module, fname) {
+                let _ = writeln!(s, "    {p}");
+            }
             if aborts {
                 for c in &asserts {
                     let _ = writeln!(s, "    asserts({}); // goliath#{}: {}", c.expr, c.id, c.daikon);
@@ -371,7 +387,7 @@ mod tests {
         let p = pkg();
         let mut set = SpecSet::default();
         set.candidates.push(Candidate { id: 1, kind: Kind::Ensures, module: "vault".into(), function: "withdraw".into(), daikon: "return0 == orig(amount)".into(), expr: "result.to_int() == amount.to_int()".into() });
-        let files = package_files(&p, "../toy_vault", &set, &|_| true, &|_, _| false);
+        let files = package_files(&p, "../toy_vault", &set, &|_| true, &|_, _| false, &|_, _| vec![]);
         assert!(files[0].1.contains("toy_vault = { local = \"../toy_vault\" }"));
         let src = &files[1].1;
         assert!(src.contains("#[mode(spec), ext(spec(prove, ignore_abort, target = toy_vault::vault::withdraw))]"));
@@ -385,11 +401,11 @@ mod tests {
         let mut set = SpecSet::default();
         set.candidates.push(Candidate { id: 1, kind: Kind::Ensures, module: "vault".into(), function: "withdraw".into(), daikon: "return0 == orig(amount)".into(), expr: "result.to_int() == amount.to_int()".into() });
         set.candidates.push(Candidate { id: 2, kind: Kind::Asserts, module: "vault".into(), function: "withdraw".into(), daikon: "v.owner == sender".into(), expr: "v.owner() == ctx.sender()".into() });
-        let checked = package_files(&p, "..", &set, &|_| true, &|_, _| true);
+        let checked = package_files(&p, "..", &set, &|_| true, &|_, _| true, &|_, _| vec![]);
         let src = &checked[1].1;
         assert!(src.contains("ext(spec(prove, target = toy_vault::vault::withdraw))]\nfun withdraw_spec(v: &mut Vault, amount: u64, ctx: &TxContext): u64 {\n    asserts(v.owner() == ctx.sender()); // goliath#2: v.owner == sender\n    let old_v = clone!(v);"), "{src}");
         // Without abort checking the asserts are left out and ignore_abort stays.
-        let unchecked = package_files(&p, "..", &set, &|_| true, &|_, _| false);
+        let unchecked = package_files(&p, "..", &set, &|_| true, &|_, _| false, &|_, _| vec![]);
         assert!(unchecked[1].1.contains("spec(prove, ignore_abort,") && !unchecked[1].1.contains("asserts(v.owner"));
     }
 }

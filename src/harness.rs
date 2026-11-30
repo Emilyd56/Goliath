@@ -48,6 +48,8 @@ impl Function {
 pub struct Package {
     pub name: String,
     pub structs: BTreeMap<String, Vec<String>>,
+    /// Each module's `use` declarations, so specs resolve the types in its signatures the same way.
+    pub uses: BTreeMap<String, Vec<String>>,
     pub functions: Vec<Function>,
 }
 
@@ -118,6 +120,15 @@ fn parse_module(src: &str, pkg: &mut Package, allow_test_only: bool) {
         if !name.is_empty() {
             pkg.structs.entry(module.clone()).or_default().push(name);
         }
+    }
+    // Top-level `use` declarations (possibly spanning lines), up to their `;`.
+    let mut rest_uses = src;
+    while let Some(i) = rest_uses.find("\nuse ") {
+        let after = &rest_uses[i + 1..];
+        let Some(end) = after.find(';') else { break };
+        let decl = after[..=end].split_whitespace().collect::<Vec<_>>().join(" ").replace("{ ", "{").replace(" }", "}");
+        pkg.uses.entry(module.clone()).or_default().push(decl);
+        rest_uses = &after[end..];
     }
     let mut rest = src;
     while let Some(i) = rest.find("public fun ") {

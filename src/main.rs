@@ -16,7 +16,8 @@
 //!       fuzz, then prove.
 
 use goliath::daikon::DtraceWriter;
-use goliath::houdini::{self, Verdict};
+use goliath::houdini::{self, Aborts, Verdict};
+use goliath::spec::Kind;
 use goliath::trace::{convert, read_trace, Signatures, Stats};
 use goliath::{harness, invariants, spec};
 use std::fmt::Write as _;
@@ -77,26 +78,46 @@ fn prove(dir: &Path) -> Result<(), String> {
     std::fs::write(dir.join(format!("{package}.invariants.txt")), &text).map_err(|e| e.to_string())?;
     let report = invariants::parse_daikon_output(&text);
     let set = spec::candidates(&pkg, &report, &spec::read_types(&dtrace));
-    eprintln!("goliath: {} candidate postconditions ({} left out: see the report)", set.candidates.len(), set.skipped.len());
+    let n_ensures = set.candidates.iter().filter(|c| c.kind == Kind::Ensures).count();
+    eprintln!("goliath: {n_ensures} candidate postconditions, {} candidate abort conditions ({} left out: see the report)", set.candidates.len() - n_ensures, set.skipped.len());
     let specs_dir = dir.join("goliath_specs");
-    let verdicts = houdini::run(&pkg, &set, &specs_dir, "..", &mut houdini::sui_prover, &mut |m| eprintln!("goliath: {m}"))?;
-    let proven = verdicts.iter().filter(|(_, v)| *v == Verdict::Proven).count();
-    eprintln!("goliath: {proven} of {} proven -> {}", verdicts.len(), specs_dir.display());
+    let outcome = houdini::run(&pkg, &set, &specs_dir, "..", &mut houdini::sui_prover, &mut |m| eprintln!("goliath: {m}"))?;
+    let verdicts = &outcome.verdicts;
+    let proven_of = |k: Kind| verdicts.iter().filter(|(c, v)| c.kind == k && *v == Verdict::Proven).collect::<Vec<_>>();
+    let (post, pre) = (proven_of(Kind::Ensures), proven_of(Kind::Asserts));
+    eprintln!("goliath: {} postconditions and {} abort conditions proven -> {}", post.len(), pre.len(), specs_dir.display());
 
     let mut r = String::new();
     let _ = writeln!(r, "# Goliath report: {package}\n\nCandidates come from Daikon on fuzzing traces; only what the Sui Prover proved is in the specs.\n");
-    let _ = writeln!(r, "## Proven ({proven})\n");
-    for (c, _) in verdicts.iter().filter(|(_, v)| *v == Verdict::Proven) {
+    let _ = writeln!(r, "## Proven postconditions ({})\n\nWhat holds whenever the function returns.\n", post.len());
+    for (c, _) in &post {
         let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}`", c.module, c.function, c.id, c.daikon);
     }
-    let _ = writeln!(r, "\n## Refuted by the prover\n\nTrue on every fuzzed run, false in general: the fuzzer never reached the counterexample.\n");
-    for (c, v) in &verdicts {
+    let _ = writeln!(r, "\n## When each function aborts\n");
+    for ((m, f), a) in &outcome.aborts {
+        match a {
+            Aborts::Described => {
+                let conds: Vec<String> = pre.iter().filter(|(c, _)| &c.module == m && &c.function == f).map(|(c, _)| format!("`{}` (goliath#{})", c.daikon, c.id)).collect();
+                if conds.is_empty() {
+                    let _ = writeln!(r, "- `{m}::{f}`: proven never to abort");
+                } else {
+                    let _ = writeln!(r, "- `{m}::{f}`: proven to abort exactly when one of these is false: {}", conds.join(", "));
+                }
+            }
+            Aborts::Uncovered(loc) => {
+                let _ = writeln!(r, "- `{m}::{f}`: not fully described. It can abort at `{loc}` in a way no candidate covers, so its spec keeps `ignore_abort`. A condition for that abort never held on every fuzzed call, or isn't translatable yet.");
+            }
+        }
+    }
+    let _ = writeln!(r, "\n## Refuted by the prover\n\nTrue on every fuzzed run, false in general: the fuzzer never reached the counterexample. For an abort condition, that means some call succeeds while it is false.\n");
+    for (c, v) in verdicts {
         if let Verdict::Refuted(round) = v {
-            let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}` (round {round})", c.module, c.function, c.id, c.daikon);
+            let what = if c.kind == Kind::Asserts { "abort condition" } else { "postcondition" };
+            let _ = writeln!(r, "- `{}::{}` goliath#{} ({what}): `{}` (round {round})", c.module, c.function, c.id, c.daikon);
         }
     }
     let _ = writeln!(r, "\n## Didn't compile\n");
-    for (c, v) in &verdicts {
+    for (c, v) in verdicts {
         if let Verdict::DidNotCompile(_, msg) = v {
             let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}` ({msg})", c.module, c.function, c.id, c.daikon);
         }

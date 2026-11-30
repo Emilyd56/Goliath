@@ -1,12 +1,18 @@
 //! The Houdini loop: keep only the candidates the Sui Prover proves.
 //!
-//! Write the spec package with every remaining candidate, run `sui-prover`, drop each candidate whose `ensures` it
-//! refutes (or that doesn't compile), and repeat until a run refutes nothing. Dropping one postcondition never makes
-//! another one false, so what survives is proven together.
+//! Phase 1, postconditions: write every remaining `ensures` with `ignore_abort`, run `sui-prover`, drop each one it
+//! refutes (or that doesn't compile), repeat until a run refutes nothing. Dropping a postcondition never makes another
+//! one false, so the survivors are proven together.
+//!
+//! Phase 2, abort conditions: add the `asserts` candidates (what held before every successful call) to each function
+//! that has a spec, and drop `ignore_abort`. The prover then checks the function aborts exactly when one of them is
+//! false. An `asserts` that is too strict (false for some call that succeeds) is refuted on its own line and dropped.
+//! A function that can abort in a way no candidate covers gets "code should not abort" pointing into the package's
+//! source; that function goes back to `ignore_abort` and the report names the uncovered abort.
 
-use crate::spec::{package_files, Candidate, SpecSet};
 use crate::harness::Package;
-use std::collections::BTreeSet;
+use crate::spec::{package_files, Candidate, Kind, SpecSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -14,10 +20,28 @@ use std::process::Command;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Proven,
-    /// Refuted by the prover in this round (1-based).
+    /// Refuted by the prover in this round (1-based, counted across both phases).
     Refuted(usize),
     /// The generated Move for it didn't compile, in this round.
     DidNotCompile(usize, String),
+    /// An abort condition of a function whose aborts couldn't be fully described, so it wasn't checked.
+    Unchecked,
+}
+
+/// What phase 2 concluded about a function's aborts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Aborts {
+    /// It aborts exactly when one of its proven `asserts` is false (none: it never aborts).
+    Described,
+    /// It can abort at this source location in a way no candidate covers.
+    Uncovered(String),
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub verdicts: Vec<(Candidate, Verdict)>,
+    /// By (module, function).
+    pub aborts: BTreeMap<(String, String), Aborts>,
 }
 
 /// Candidate ids the prover output blames: each `error:` block points at a spec line, and that line's
@@ -31,14 +55,52 @@ pub fn blamed(output: &str, files: &[(String, String)]) -> Vec<(usize, bool, Str
             message = m.trim_start_matches(|c: char| c == ':' || c == '[' || c.is_ascii_alphanumeric() || c == ']').trim().to_string();
             continue;
         }
-        let Some(loc) = line.split("┌─").nth(1).map(str::trim) else { continue };
-        let mut parts = loc.rsplitn(3, ':');
-        let (_col, Some(lineno), Some(path)) = (parts.next(), parts.next().and_then(|l| l.parse::<usize>().ok()), parts.next()) else { continue };
-        let path = path.trim_start_matches("./");
+        let Some((path, lineno)) = location(&line) else { continue };
         let Some((_, src)) = files.iter().find(|(p, _)| path.ends_with(p.as_str())) else { continue };
         let Some(text) = src.lines().nth(lineno.saturating_sub(1)) else { continue };
         if let Some(id) = text.split("goliath#").nth(1).and_then(|r| r.split(':').next()).and_then(|n| n.parse().ok()) {
             out.push((id, message.contains("does not hold"), message.clone()));
+        }
+    }
+    out
+}
+
+/// `   ┌─ ./sources/vault_specs.move:12:5` → ("sources/vault_specs.move", 12).
+fn location(line: &str) -> Option<(String, usize)> {
+    let loc = line.split("┌─").nth(1)?.trim();
+    let mut parts = loc.rsplitn(3, ':');
+    let (_col, lineno, path) = (parts.next(), parts.next()?.parse::<usize>().ok()?, parts.next()?);
+    Some((path.trim_start_matches("./").to_string(), lineno))
+}
+
+/// Functions the prover says can abort uncovered: ((module, function), source location), from a "code should not
+/// abort" error followed by the failing `<module>_specs::<function>_spec_...` line.
+pub fn uncovered_aborts(output: &str) -> Vec<((String, String), String)> {
+    let mut out = Vec::new();
+    let mut pending: Option<(String, Option<String>)> = None;
+    for line in output.lines() {
+        let line = strip_ansi(line);
+        if let Some(m) = line.strip_prefix("error") {
+            pending = Some((m.to_string(), None));
+            continue;
+        }
+        if let (Some((_, loc @ None)), Some((path, n))) = (pending.as_mut(), location(&line)) {
+            *loc = Some(format!("{path}:{n}"));
+            continue;
+        }
+        let status = line.trim_start();
+        if status.starts_with('✅') || status.starts_with('❌') {
+            if let (true, Some((msg, loc))) = (status.starts_with('❌'), pending.take()) {
+                if msg.contains("should not abort") {
+                    let name = status.trim_start_matches('❌').trim().split_whitespace().next().unwrap_or_default();
+                    if let Some((m, f)) = name.split_once("::") {
+                        let module = m.trim_end_matches("_specs").to_string();
+                        let function = f.rsplit_once("_spec_").map_or(f, |(a, _)| a).to_string();
+                        out.push(((module, function), loc.unwrap_or_else(|| "an unknown location".into())));
+                    }
+                }
+            }
+            pending = None;
         }
     }
     out
@@ -61,7 +123,17 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Runs the loop, writing the spec package to `specs_dir` (its dependency on the package is `package_path`).
+fn write_files(specs_dir: &Path, files: &[(String, String)]) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(specs_dir.join("sources"));
+    for (p, text) in files {
+        let path = specs_dir.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Runs both phases, writing the spec package to `specs_dir` (its dependency on the package is `package_path`).
 /// `prove` runs the prover on a directory and returns (succeeded, output).
 pub fn run(
     pkg: &Package,
@@ -70,26 +142,25 @@ pub fn run(
     package_path: &str,
     prove: &mut dyn FnMut(&Path) -> Result<(bool, String), String>,
     log: &mut dyn FnMut(&str),
-) -> Result<Vec<(Candidate, Verdict)>, String> {
-    let mut verdicts: Vec<(Candidate, Option<Verdict>)> = set.candidates.iter().map(|c| (c.clone(), None)).collect();
-    for round in 1.. {
-        let alive: BTreeSet<usize> = verdicts.iter().filter(|(_, v)| v.is_none()).map(|(c, _)| c.id).collect();
+) -> Result<Outcome, String> {
+    let mut verdicts: BTreeMap<usize, Verdict> = BTreeMap::new();
+    let mut round = 0;
+
+    // Phase 1: postconditions.
+    loop {
+        let alive: BTreeSet<usize> = set.candidates.iter().filter(|c| c.kind == Kind::Ensures && !verdicts.contains_key(&c.id)).map(|c| c.id).collect();
         if alive.is_empty() {
             break;
         }
-        let files = package_files(pkg, package_path, set, &|c: &Candidate| alive.contains(&c.id));
-        let _ = std::fs::remove_dir_all(specs_dir.join("sources"));
-        for (p, text) in &files {
-            let path = specs_dir.join(p);
-            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-            std::fs::write(&path, text).map_err(|e| e.to_string())?;
-        }
+        round += 1;
+        let files = package_files(pkg, package_path, set, &|c| alive.contains(&c.id), &|_, _| false);
+        write_files(specs_dir, &files)?;
         let (ok, output) = prove(specs_dir)?;
         let blamed = blamed(&output, &files);
-        log(&format!("round {round}: {} candidates, {} blamed", alive.len(), blamed.iter().map(|b| b.0).collect::<BTreeSet<_>>().len()));
+        log(&format!("round {round} (postconditions): {} candidates, {} blamed", alive.len(), blamed.iter().map(|b| b.0).collect::<BTreeSet<_>>().len()));
         if ok && blamed.is_empty() {
-            for (_, v) in verdicts.iter_mut().filter(|(_, v)| v.is_none()) {
-                *v = Some(Verdict::Proven);
+            for id in alive {
+                verdicts.insert(id, Verdict::Proven);
             }
             break;
         }
@@ -97,12 +168,61 @@ pub fn run(
             return Err(format!("round {round}: the prover failed without pointing at a candidate:\n{}", tail(&output, 40)));
         }
         for (id, refuted, message) in blamed {
-            if let Some((_, v)) = verdicts.iter_mut().find(|(c, v)| c.id == id && v.is_none()) {
-                *v = Some(if refuted { Verdict::Refuted(round) } else { Verdict::DidNotCompile(round, message) });
+            verdicts.entry(id).or_insert(if refuted { Verdict::Refuted(round) } else { Verdict::DidNotCompile(round, message) });
+        }
+    }
+
+    // Phase 2: abort conditions, on top of the proven postconditions.
+    let proven: BTreeSet<usize> = verdicts.iter().filter(|(_, v)| **v == Verdict::Proven).map(|(id, _)| *id).collect();
+    let mut checked: BTreeSet<(String, String)> = set.candidates.iter().filter(|c| proven.contains(&c.id) || c.kind == Kind::Asserts).map(|c| (c.module.clone(), c.function.clone())).collect();
+    let mut aborts: BTreeMap<(String, String), Aborts> = BTreeMap::new();
+    loop {
+        let alive: BTreeSet<usize> = set
+            .candidates
+            .iter()
+            .filter(|c| c.kind == Kind::Asserts && !verdicts.contains_key(&c.id) && checked.contains(&(c.module.clone(), c.function.clone())))
+            .map(|c| c.id)
+            .collect();
+        if checked.is_empty() {
+            break;
+        }
+        round += 1;
+        let keep = |c: &Candidate| proven.contains(&c.id) || alive.contains(&c.id);
+        let is_checked = |m: &str, f: &str| checked.contains(&(m.to_string(), f.to_string()));
+        let files = package_files(pkg, package_path, set, &keep, &is_checked);
+        write_files(specs_dir, &files)?;
+        let (ok, output) = prove(specs_dir)?;
+        let blamed = blamed(&output, &files);
+        let uncovered = uncovered_aborts(&output);
+        log(&format!("round {round} (abort conditions): {} candidates, {} blamed, {} functions with an uncovered abort", alive.len(), blamed.len(), uncovered.len()));
+        if ok && blamed.is_empty() && uncovered.is_empty() {
+            for id in alive {
+                verdicts.insert(id, Verdict::Proven);
+            }
+            for f in checked {
+                aborts.entry(f).or_insert(Aborts::Described);
+            }
+            break;
+        }
+        if blamed.is_empty() && uncovered.is_empty() {
+            return Err(format!("round {round}: the prover failed without pointing at a candidate:\n{}", tail(&output, 40)));
+        }
+        for (id, refuted, message) in blamed {
+            verdicts.entry(id).or_insert(if refuted { Verdict::Refuted(round) } else { Verdict::DidNotCompile(round, message) });
+        }
+        for (f, loc) in uncovered {
+            if checked.remove(&f) {
+                aborts.insert(f, Aborts::Uncovered(loc));
             }
         }
     }
-    Ok(verdicts.into_iter().map(|(c, v)| (c, v.unwrap_or(Verdict::Proven))).collect())
+
+    let verdicts = set
+        .candidates
+        .iter()
+        .map(|c| (c.clone(), verdicts.get(&c.id).cloned().unwrap_or(if c.kind == Kind::Asserts { Verdict::Unchecked } else { Verdict::Proven })))
+        .collect();
+    Ok(Outcome { verdicts, aborts })
 }
 
 fn tail(s: &str, n: usize) -> String {
@@ -114,7 +234,10 @@ fn tail(s: &str, n: usize) -> String {
 /// README's setup uses (`~/tools/boogie-asym`, `~/bin/z3`).
 pub fn sui_prover(dir: &Path) -> Result<(bool, String), String> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut cmd = Command::new("sui-prover");
+    // One stream, in order: errors go to stderr and the per-spec ✅/❌ lines to stdout, and `uncovered_aborts` needs
+    // each error next to the spec line that follows it.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sui-prover 2>&1"]);
     cmd.current_dir(dir);
     for (var, default) in [("BOOGIE_EXE", format!("{home}/tools/boogie-asym")), ("Z3_EXE", format!("{home}/bin/z3")), ("DOTNET_ROOT", format!("{home}/.dotnet"))] {
         if std::env::var_os(var).is_none() {
@@ -150,5 +273,12 @@ mod tests {
     fn lines_without_a_tag_blame_nothing() {
         let files = vec![("sources/vault_specs.move".to_string(), "a\nb\nc\nd".to_string())];
         assert!(blamed(OUTPUT, &files).is_empty());
+    }
+
+    #[test]
+    fn finds_an_uncovered_abort_and_its_source_line() {
+        let out = "error: code should not abort\n   ┌─ /root/goliath/examples/toy_vault/sources/vault.move:28:5\n   │\n28 │     assert!(amount <= v.balance, EInsufficient);\n❌ vault_specs::withdraw_spec_Check (1.2s)\n✅ vault_specs::withdraw_spec_Assume\n";
+        assert_eq!(uncovered_aborts(out), vec![(("vault".to_string(), "withdraw".to_string()), "/root/goliath/examples/toy_vault/sources/vault.move:28".to_string())]);
+        assert!(uncovered_aborts(OUTPUT).is_empty());
     }
 }

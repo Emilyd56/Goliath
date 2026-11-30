@@ -23,10 +23,24 @@ use std::path::Path;
 pub struct Function {
     pub module: String,
     pub name: String,
+    /// Type parameters as written, e.g. "<Q, T: drop>", or "" for a non-generic function.
+    pub type_params: String,
     /// (name, type) as written, e.g. ("v", "&mut Vault").
     pub params: Vec<(String, String)>,
     /// The return type as written, or "" for none.
     pub returns: String,
+}
+
+impl Function {
+    /// The type parameter names, for an explicit instantiation: "<Q, T: drop>" → "<Q, T>".
+    pub fn type_args(&self) -> String {
+        let inner = self.type_params.trim().trim_start_matches('<').trim_end_matches('>');
+        if inner.trim().is_empty() {
+            return String::new();
+        }
+        let names: Vec<String> = split_top_level(inner).iter().map(|p| p.split(':').next().unwrap_or("").trim().trim_start_matches("phantom ").trim().to_string()).collect();
+        format!("<{}>", names.join(", "))
+    }
 }
 
 /// The package's structs, by module, and its public functions.
@@ -44,9 +58,37 @@ pub fn read_package(dir: &Path, name: &str) -> Result<Package, String> {
     files.sort();
     for path in files.into_iter().filter(|p| p.extension().and_then(|e| e.to_str()) == Some("move")) {
         let src = strip_comments(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?);
-        parse_module(&src, &mut pkg);
+        parse_module(&src, &mut pkg, false);
     }
     Ok(pkg)
+}
+
+/// The fixture file a package may provide for packages whose objects no single constructor builds.
+pub const FIXTURE: &str = "tests/goliath_fixture.move";
+
+/// Reads `tests/goliath_fixture.move` when the package has one: a `#[test_only]` module `goliath_fixture` with
+///
+/// - `public fun setup(): World` that builds everything (any struct name works),
+/// - `public fun teardown(w: World)` that disposes of it,
+/// - actions `public fun act_<name>(w: &mut World, <integers, bools, addresses>)`, each wrapping calls into the
+///   package (taking shared objects, building hot potatoes, switching senders).
+///
+/// The harness then drives setup/actions/teardown instead of discovering constructors, and the trace still records
+/// every call the actions make into the package's own modules. Senders: actions that take an `address` get one of
+/// @0xA11CE, @0xB0B, @0xCA401, so a fixture should use those as its roles.
+pub fn read_fixture(dir: &Path, name: &str) -> Result<Option<Package>, String> {
+    let path = dir.join(FIXTURE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let src = strip_comments(&std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+    let mut pkg = Package { name: name.to_string(), ..Default::default() };
+    parse_module(&src, &mut pkg, true);
+    pkg.functions.retain(|f| f.name == "setup" || f.name == "teardown" || f.name.starts_with("act_"));
+    if !pkg.functions.iter().any(|f| f.name == "setup") {
+        return Err(format!("{FIXTURE} has no `public fun setup()`"));
+    }
+    Ok(Some(pkg))
 }
 
 fn strip_comments(src: &str) -> String {
@@ -64,11 +106,11 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
-fn parse_module(src: &str, pkg: &mut Package) {
+fn parse_module(src: &str, pkg: &mut Package, allow_test_only: bool) {
     let Some(module) = src.split("module ").nth(1).and_then(|r| r.split(|c| c == ';' || c == '{').next()).and_then(|m| m.trim().rsplit("::").next()) else { return };
     let module = module.trim().to_string();
-    // Skip #[test_only] modules that live in sources/.
-    if src.split("module ").next().is_some_and(|head| head.contains("#[test_only]")) {
+    // Skip #[test_only] modules that live in sources/ (a fixture is one on purpose).
+    if !allow_test_only && src.split("module ").next().is_some_and(|head| head.contains("#[test_only]")) {
         return;
     }
     for piece in src.split("struct ").skip(1) {
@@ -84,9 +126,7 @@ fn parse_module(src: &str, pkg: &mut Package) {
         // `public(package) fun` doesn't match "public fun ", so only truly public functions come through.
         let name: String = after.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
         let Some(open) = after.find('(') else { continue };
-        if after[..open].contains('<') {
-            continue; // generic functions need type arguments; left out for now
-        }
+        let type_params = after[name.len()..open].trim().to_string();
         let Some(close) = matching_paren(after, open) else { continue };
         let params = split_top_level(&after[open + 1..close])
             .into_iter()
@@ -95,7 +135,7 @@ fn parse_module(src: &str, pkg: &mut Package) {
         let tail = &after[close + 1..];
         let body = tail.find('{').unwrap_or(tail.len());
         let returns = tail[..body].trim().trim_start_matches(':').trim().to_string();
-        pkg.functions.push(Function { module: module.clone(), name, params, returns });
+        pkg.functions.push(Function { module: module.clone(), name, type_params, params, returns });
     }
 }
 
@@ -180,15 +220,21 @@ pub fn generate(pkg: &Package) -> (String, Vec<(String, String)>) {
     // Constructors: return a package struct by value, take only plain arguments.
     let mut constructors: BTreeMap<String, &Function> = BTreeMap::new();
     let none = BTreeMap::new();
-    for f in &pkg.functions {
+    for f in pkg.functions.iter().filter(|f| f.type_params.is_empty()) {
         if is_struct(&f.returns) && !constructors.contains_key(&f.returns) && f.params.iter().all(|(_, t)| classify(t, &none).is_some()) {
             constructors.insert(f.returns.clone(), f);
         }
     }
     let objects: BTreeMap<String, String> = constructors.keys().enumerate().map(|(i, t)| (t.clone(), format!("o{i}"))).collect();
+    // A fixture's `teardown(w: World)` disposes of its world; anything else is destroyed with unit_test::destroy.
+    let teardown: BTreeMap<String, &Function> = pkg.functions.iter().filter(|f| f.name == "teardown" && f.params.len() == 1).filter_map(|f| objects.contains_key(&f.params[0].1).then(|| (f.params[0].1.clone(), f))).collect();
     let mut ops = Vec::new();
     for f in &pkg.functions {
-        if constructors.get(&f.returns).is_some_and(|c| c.name == f.name && c.module == f.module) {
+        if constructors.get(&f.returns).is_some_and(|c| c.name == f.name && c.module == f.module) || teardown.values().any(|t| t.name == f.name && t.module == f.module) {
+            continue;
+        }
+        if !f.type_params.is_empty() {
+            skipped.push((format!("{}::{}", f.module, f.name), "is generic (wrap it in a fixture action to fuzz it)".to_string()));
             continue;
         }
         let args: Option<Vec<Arg>> = f.params.iter().map(|(_, t)| classify(t, &objects)).collect();
@@ -304,8 +350,15 @@ fun ctx(state: &mut u64): TxContext {
         s.push_str("        ;\n");
     }
     s.push_str("        i = i + 1;\n    };\n");
-    for o in objects.values() {
-        let _ = writeln!(s, "    std::unit_test::destroy({o});");
+    for (ty, o) in &objects {
+        match teardown.get(ty) {
+            Some(t) => {
+                let _ = writeln!(s, "    {}::{}({o});", t.module, t.name);
+            }
+            None => {
+                let _ = writeln!(s, "    std::unit_test::destroy({o});");
+            }
+        }
     }
     s.push_str("}\n");
     // Many independent tests: an abort ends only its own test's iterations, so one `sui move test` run still yields
@@ -338,7 +391,7 @@ public fun balance(v: &Vault): u64 { v.balance }
 
     fn pkg() -> Package {
         let mut p = Package { name: "toy_vault".into(), ..Default::default() };
-        parse_module(&strip_comments(VAULT), &mut p);
+        parse_module(&strip_comments(VAULT), &mut p, false);
         p
     }
 
@@ -346,16 +399,47 @@ public fun balance(v: &Vault): u64 { v.balance }
     fn reads_public_functions_only() {
         let p = pkg();
         let names: Vec<&str> = p.functions.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["new", "deposit", "withdraw", "balance"]);
+        assert_eq!(names, ["new", "deposit", "withdraw", "generic", "balance"]);
+        assert_eq!(p.functions[3].type_params, "<T>");
+        assert_eq!(p.functions[3].type_args(), "<T>");
         assert_eq!(p.functions[2].params, [("v".into(), "&mut Vault".into()), ("amount".into(), "u64".into()), ("ctx".into(), "&TxContext".into())]);
         assert_eq!(p.functions[2].returns, "u64");
         assert_eq!(p.structs["vault"], ["Vault"]);
     }
 
     #[test]
+    fn type_args_drop_constraints() {
+        let f = Function { module: "m".into(), name: "f".into(), type_params: "<phantom Q, T: drop + store>".into(), params: vec![], returns: String::new() };
+        assert_eq!(f.type_args(), "<Q, T>");
+    }
+
+    #[test]
+    fn a_fixture_drives_setup_actions_and_teardown() {
+        let src = r#"
+#[test_only]
+module p::goliath_fixture;
+public struct World { n: u64 }
+public fun setup(): World { World { n: 0 } }
+public fun teardown(w: World) { let World { n: _ } = w; }
+public fun act_bump(w: &mut World, by: u64, who: address) { }
+public fun helper(w: &mut World) { }
+"#;
+        let mut p = Package { name: "p".into(), ..Default::default() };
+        parse_module(&strip_comments(src), &mut p, true);
+        p.functions.retain(|f| f.name == "setup" || f.name == "teardown" || f.name.starts_with("act_"));
+        let (h, skipped) = generate(&p);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert!(h.contains("let mut o0 = goliath_fixture::setup();"), "{h}");
+        assert!(h.contains("goliath_fixture::act_bump(&mut o0, int(&mut st), addr(&mut st));"));
+        assert!(h.contains("    goliath_fixture::teardown(o0);"));
+        assert!(!h.contains("helper") && !h.contains("unit_test::destroy(o0)"));
+    }
+
+    #[test]
     fn harness_constructs_then_calls_every_operation() {
         let (src, skipped) = generate(&pkg());
-        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(skipped[0].1.contains("generic"));
         assert!(src.contains("let mut o0 = vault::new(int(&mut st), &mut c1);"), "{src}");
         assert!(src.contains("vault::deposit(&mut o0, int(&mut st));"));
         assert!(src.contains("let _ = vault::withdraw(&mut o0, int(&mut st), &c2);"));

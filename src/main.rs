@@ -138,7 +138,15 @@ fn prove(dir: &Path) -> Result<(), String> {
 
 fn fuzz(dir: &Path, rounds: u32, iterations: u32) -> Result<(), String> {
     let package = package_name(dir)?;
-    let pkg = harness::read_package(dir, &package)?;
+    // A fixture (tests/goliath_fixture.move) replaces constructor discovery: its setup, actions and teardown drive the
+    // package, and the traces still record the package's own calls.
+    let pkg = match harness::read_fixture(dir, &package)? {
+        Some(fixture) => {
+            eprintln!("goliath: using {} ({} actions)", harness::FIXTURE, fixture.functions.iter().filter(|f| f.name.starts_with("act_")).count());
+            fixture
+        }
+        None => harness::read_package(dir, &package)?,
+    };
     let (source, skipped) = harness::generate(&pkg);
     std::fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("tests").join("goliath_fuzz.move"), source).map_err(|e| e.to_string())?;
@@ -149,7 +157,8 @@ fn fuzz(dir: &Path, rounds: u32, iterations: u32) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dir.join("traces"));
     let mut aborted_rounds = 0;
     for round in 1..=rounds {
-        let out = Command::new("sui")
+        // SUI_BIN picks the Sui CLI (a package may need a newer one than the default `sui` on PATH).
+        let out = Command::new(std::env::var("SUI_BIN").unwrap_or_else(|_| "sui".into()))
             .args(["move", "test", "goliath_sequence", "--trace", "--rand-num-iters", &iterations.to_string()])
             .current_dir(dir)
             .output()

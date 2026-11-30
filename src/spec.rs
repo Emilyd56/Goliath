@@ -270,7 +270,7 @@ pub fn package_files(pkg: &Package, package_path: &str, set: &SpecSet, keep: &dy
             let ret = if f.returns.is_empty() { String::new() } else { format!(": {}", f.returns) };
             let flags = if aborts { "prove" } else { "prove, ignore_abort" };
             let _ = writeln!(s, "#[mode(spec), ext(spec({flags}, target = {}::{}::{}))]", pkg.name, module, fname);
-            let _ = writeln!(s, "fun {fname}_spec({params}){ret} {{");
+            let _ = writeln!(s, "fun {fname}_spec{}({params}){ret} {{", f.type_params);
             if aborts {
                 for c in &asserts {
                     let _ = writeln!(s, "    asserts({}); // goliath#{}: {}", c.expr, c.id, c.daikon);
@@ -283,12 +283,14 @@ pub fn package_files(pkg: &Package, package_path: &str, set: &SpecSet, keep: &dy
             }
             let args = f.params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
             let tuple = crate::harness::tuple_of_plain(&f.returns).map(|n| (0..n).map(|i| format!("result{i}")).collect::<Vec<_>>().join(", "));
+            // Generic calls name their type arguments: a type parameter may appear only in the return type.
+            let call = format!("{module}::{fname}{}({args})", f.type_args());
             if f.returns.is_empty() {
-                let _ = writeln!(s, "    {module}::{fname}({args});");
+                let _ = writeln!(s, "    {call};");
             } else if let Some(names) = &tuple {
-                let _ = writeln!(s, "    let ({names}) = {module}::{fname}({args});");
+                let _ = writeln!(s, "    let ({names}) = {call};");
             } else {
-                let _ = writeln!(s, "    let result = {module}::{fname}({args});");
+                let _ = writeln!(s, "    let result = {call};");
             }
             for c in &ensures {
                 let _ = writeln!(s, "    ensures({}); // goliath#{}: {}", c.expr, c.id, c.daikon);
@@ -316,6 +318,7 @@ mod tests {
         let f = |name: &str, params: &[(&str, &str)], returns: &str| Function {
             module: "vault".into(),
             name: name.into(),
+            type_params: String::new(),
             params: params.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect(),
             returns: returns.into(),
         };

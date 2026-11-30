@@ -38,8 +38,18 @@ fun withdraw_spec(v: &mut Vault, amount: u64, ctx: &TxContext): u64 {
 }
 ```
 
-The 10 refuted candidates held on every fuzzed call but are false in general, for example "a deposit always increases
-the balance" (not for `deposit(0)`). See [`examples/toy_vault/goliath_specs/REPORT.md`](examples/toy_vault/goliath_specs/REPORT.md).
+The refuted candidates held on every fuzzed call but are false in general, for example "a deposit always increases
+the balance" (not for `deposit(0)`).
+
+It also proves exactly when each function aborts, matching the vault's `assert!` lines one for one:
+
+| Function | Proven to abort exactly when |
+|---|---|
+| `deposit` | `amount + balance > cap` |
+| `withdraw` | `sender != owner`, or `amount > balance` |
+| `new` | never |
+
+See [`examples/toy_vault/goliath_specs/REPORT.md`](examples/toy_vault/goliath_specs/REPORT.md).
 
 ## Usage
 
@@ -79,11 +89,21 @@ cargo build --release
   `orig(...)`), and an aborted call goes to its own ABORT point so failing inputs don't weaken what's inferred.
 - **Specs** (`src/spec.rs`): fields are read through the package's accessors, numbers are compared as unbounded
   integers, and every `ensures` is tagged so the prover's errors map back to candidates.
-- **Houdini** (`src/houdini.rs`): drop refuted or uncompilable candidates and rerun until nothing is refuted.
+- **Houdini** (`src/houdini.rs`), three phases:
+  1. postconditions (`ensures`, with `ignore_abort`): drop refuted or uncompilable candidates, rerun until nothing is
+     refuted;
+  2. abort conditions: what held before every successful call becomes `asserts`, and `ignore_abort` goes. A too-strict
+     one is refuted and dropped; an abort nothing covers is reported with its source line, and that function keeps
+     `ignore_abort`;
+  3. minimizing: each proven abort condition is removed in turn, and stays out if the function remains fully
+     described.
+- **Candidate shaping**: pairwise sums of numeric values are recorded so cap checks (`balance + amount <= cap`)
+  become candidates; each strict inequality also gets a non-strict twin; candidates true for any unsigned values are
+  dropped.
 
 ## Limits (today)
 
-- Postconditions only (`ignore_abort`). Abort conditions (`asserts`) from the ABORT points are next.
+- Proving takes minutes, because every Houdini round is a full prover run.
 - Fields need a public accessor (or a `#[test_only]` one); otherwise the candidate is listed as not translated.
 - No generic functions, and only constructors whose arguments are plain values. Objects are built only through
   the package's own constructors.

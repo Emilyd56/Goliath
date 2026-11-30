@@ -275,9 +275,17 @@ pub fn run(
             verdicts.entry(id).or_insert(if refuted { Verdict::Refuted(round) } else { Verdict::DidNotCompile(round, message) });
         }
         for f in timeouts {
-            let mine: Vec<usize> = set.candidates.iter().filter(|c| alive.contains(&c.id) && !verdicts.contains_key(&c.id) && (c.module.clone(), c.function.clone()) == f).map(|c| c.id).collect();
+            let in_f = |c: &Candidate| c.kind == Kind::Ensures && (c.module.clone(), c.function.clone()) == f;
+            let mine: Vec<usize> = set.candidates.iter().filter(|c| alive.contains(&c.id) && !verdicts.contains_key(&c.id) && in_f(c)).map(|c| c.id).collect();
             if mine.len() == 1 {
-                verdicts.insert(mine[0], Verdict::TimedOut);
+                // A spec with one condition still timing out means the function itself is too costly for the prover:
+                // its other candidates, set aside or not, would time out the same way.
+                let rest: Vec<usize> = set.candidates.iter().filter(|c| in_f(c) && !verdicts.contains_key(&c.id)).map(|c| c.id).collect();
+                for id in rest {
+                    verdicts.insert(id, Verdict::TimedOut);
+                    deferred.remove(&id);
+                }
+                log(&format!("{}::{} times out even with one condition: its postconditions are left unknown", f.0, f.1));
             } else {
                 deferred.extend(mine.iter().skip(mine.len() / 2));
             }

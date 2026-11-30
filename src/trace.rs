@@ -79,8 +79,9 @@ struct Open {
     module: String,
     function: String,
     pre: Vec<(Var, Value)>,
-    /// `&mut` arguments: parameter name, the root location they point to, and the object now.
-    muts: Vec<(String, Json, Json)>,
+    /// `&mut` arguments: parameter name, the root location they point into, their full location, and the root value
+    /// now (writes report the whole root).
+    muts: Vec<(String, Json, Json, Json)>,
     /// By-value and `&` arguments, unchanged by the call.
     fixed: Vec<(Var, Value)>,
 }
@@ -110,11 +111,11 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
             let mut call = Open { frame_id, module: module.into(), function: function.into(), pre: vec![], muts: vec![], fixed: vec![] };
             for (name, arg) in names.iter().zip(f["parameters"].as_array().into_iter().flatten()) {
                 if let Some(r) = arg.get("MutRef") {
-                    let flat = flatten(name, &r["snapshot"]);
+                    let flat = flatten(name, deref(&r["snapshot"], &r["location"]));
                     call.pre.extend(flat);
-                    call.muts.push((name.clone(), root_of(&r["location"]), r["snapshot"].clone()));
+                    call.muts.push((name.clone(), root_of(&r["location"]), r["location"].clone(), r["snapshot"].clone()));
                 } else {
-                    let value = arg.get("ImmRef").map(|r| &r["snapshot"]).or_else(|| arg.get("RuntimeValue").map(|r| &r["value"]));
+                    let value = arg.get("ImmRef").map(|r| deref(&r["snapshot"], &r["location"])).or_else(|| arg.get("RuntimeValue").map(|r| &r["value"]));
                     if let Some(value) = value {
                         let flat = flatten(name, value);
                         call.pre.extend(flat.clone());
@@ -127,7 +128,7 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
             let root = root_of(&write["location"]);
             let after = &write["root_value_after_write"]["RuntimeValue"]["value"];
             for call in open.iter_mut() {
-                for (_, r, now) in call.muts.iter_mut() {
+                for (_, r, _, now) in call.muts.iter_mut() {
                     if *r == root {
                         *now = after.clone();
                     }
@@ -154,8 +155,8 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
             }
             let call = open.pop().unwrap();
             let mut post = call.fixed.clone();
-            for (name, _, now) in &call.muts {
-                post.extend(flatten(name, now));
+            for (name, _, location, now) in &call.muts {
+                post.extend(flatten(name, deref(now, location)));
             }
             // A `&mut TxContext` is in `muts`, so its flattened `sender` is the placeholder again: use the one found.
             let sender = call.pre.iter().find(|(v, _)| v.name == "sender").map(|(_, val)| val.clone());
@@ -218,6 +219,31 @@ fn with_sums(pre: &[(Var, Value)]) -> Vec<(Var, Value)> {
         }
     }
     out
+}
+
+/// The field path of a location, root first: `{"Indexed": [{"Indexed": [{"Local": [0, 1]}, 2]}, 0]}` → [2, 0].
+fn field_path(location: &Json) -> Vec<usize> {
+    let mut path = Vec::new();
+    let mut l = location;
+    while let Some(inner) = l.get("Indexed") {
+        path.push(inner.get(1).and_then(Json::as_u64).unwrap_or_default() as usize);
+        l = &inner[0];
+    }
+    path.reverse();
+    path
+}
+
+/// The value a reference points at. A reference into a field (`&sc.ctx`) comes with a snapshot of the whole root
+/// value it lives in, so walk the location's field path down from the root.
+fn deref<'a>(root: &'a Json, location: &Json) -> &'a Json {
+    let mut v = root;
+    for i in field_path(location) {
+        match v["value"]["fields"].get(i).map(|f| &f[1]) {
+            Some(inner) => v = inner,
+            None => return v,
+        }
+    }
+    v
 }
 
 /// The local a location points into: `{"Indexed": [{"Local": [0, 1]}, 2]}` → `{"Local": [0, 1]}`.
@@ -386,6 +412,20 @@ mod tests {
         let t = w.finish();
         assert!(t.contains("toy.vault.withdraw():::ENTER\nthis_invocation_nonce\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\nsender\n\"0xa11ce\"\n1\n"), "{t}");
         assert!(!t.contains("sender\n\"0x0\""));
+    }
+
+    #[test]
+    fn a_reference_into_a_field_reads_that_field_not_the_root() {
+        // `&sc.inner`: the snapshot is the whole root, the location says field 1.
+        let root = json!({"type": "Struct", "value": {"type_": {"module": "scenario", "name": "Scenario"}, "fields": [
+            ["txn_number", {"type": "U64", "value": 7}],
+            ["inner", vault(42)],
+        ]}});
+        let loc = json!({"Indexed": [{"Local": [0, 0]}, 1]});
+        assert_eq!(field_path(&loc), vec![1]);
+        let v = deref(&root, &loc);
+        let names: Vec<String> = flatten("v", v).into_iter().map(|(var, _)| var.name).collect();
+        assert_eq!(names, ["v.owner", "v.balance"]);
     }
 
     #[test]

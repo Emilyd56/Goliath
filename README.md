@@ -95,6 +95,11 @@ On a large package, `--only <fn>[,<fn>...]` (a name or `module::name`) checks ju
 `--timeout <seconds>` changes the prover's limit per call (default 120). Fewer specs per call means each gets the
 prover's full attention: `goliath prove pkg --only spend,withdraw --timeout 300`.
 
+`--with-tests` (fuzz and run) also traces the package's own unit tests and learns from those runs alongside the
+random ones. Random calls give variety, which breaks coincidences; hand-written tests reach functions and states
+random calls rarely get to, including the failures `#[expected_failure]` tests are written to hit. On one real
+package, adding its 120 tests took Daikon from 43 functions observed to 120, and from 10 with recorded aborts to 49.
+
 ## Setup (Linux or WSL)
 
 - Rust, and the `sui` CLI (tested with 1.64 and 1.83; set `SUI_BIN` to pick one).

@@ -19,6 +19,10 @@
 //!     --only <fn>[,<fn>...]   check only these functions (`name` or `module::name`): fewer specs per prover call,
 //!                             so each gets the prover's full attention and a run takes a fraction of the time
 //!     --timeout <seconds>     prover time limit per call (default 120, or GOLIATH_TIMEOUT)
+//!
+//!   Option for fuzz and run:
+//!     --with-tests            also trace the package's own unit tests and learn from those runs too: tests reach
+//!                             functions and states random calls rarely do, and break coincidences the fuzzer leaves
 
 use goliath::daikon::DtraceWriter;
 use goliath::houdini::{self, Aborts, Verdict};
@@ -29,22 +33,23 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>\n\noptions for run and prove: --only <fn>[,<fn>...]  --timeout <seconds>";
+const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>\n\noptions for run and prove: --only <fn>[,<fn>...]  --timeout <seconds>\noption for run and fuzz: --with-tests";
 
 fn main() -> ExitCode {
-    let (args, only) = match parse_options(std::env::args().skip(1).collect()) {
+    let (args, opts) = match parse_options(std::env::args().skip(1).collect()) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("goliath: {e}");
             return ExitCode::FAILURE;
         }
     };
+    let (only, with_tests) = (&opts.only, opts.with_tests);
     let num = |i: usize, default: u32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
     let result = match args.first().map(String::as_str) {
-        Some("run") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25)).and_then(|()| prove(Path::new(&args[1]), &only)),
-        Some("fuzz") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25)),
+        Some("run") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25), with_tests).and_then(|()| prove(Path::new(&args[1]), only)),
+        Some("fuzz") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25), with_tests),
         Some("trace") if args.len() >= 2 => trace(Path::new(&args[1]), args.get(2).map(PathBuf::from)),
-        Some("prove") if args.len() >= 2 => prove(Path::new(&args[1]), &only),
+        Some("prove") if args.len() >= 2 => prove(Path::new(&args[1]), only),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -56,24 +61,31 @@ fn main() -> ExitCode {
     }
 }
 
-/// Splits `--only` and `--timeout` off the arguments. `--timeout` reaches the prover through GOLIATH_TIMEOUT.
-fn parse_options(raw: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
-    let (mut args, mut only) = (Vec::new(), Vec::new());
+#[derive(Default)]
+struct Options {
+    only: Vec<String>,
+    with_tests: bool,
+}
+
+/// Splits the options off the arguments. `--timeout` reaches the prover through GOLIATH_TIMEOUT.
+fn parse_options(raw: Vec<String>) -> Result<(Vec<String>, Options), String> {
+    let (mut args, mut opts) = (Vec::new(), Options::default());
     let mut it = raw.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--only" => {
                 let list = it.next().ok_or("--only needs a comma-separated list of functions")?;
-                only.extend(list.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from));
+                opts.only.extend(list.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from));
             }
             "--timeout" => {
                 let t = it.next().filter(|t| t.parse::<u32>().map_or(false, |n| n > 0)).ok_or("--timeout needs a number of seconds")?;
                 std::env::set_var("GOLIATH_TIMEOUT", t);
             }
+            "--with-tests" => opts.with_tests = true,
             _ => args.push(a),
         }
     }
-    Ok((args, only))
+    Ok((args, opts))
 }
 
 /// Whether `module::function` is one of the `--only` names (`name` or `module::name`); everything is, with no `--only`.
@@ -222,7 +234,7 @@ fn shadow_package(dir: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn fuzz(dir: &Path, rounds: u32, iterations: u32) -> Result<(), String> {
+fn fuzz(dir: &Path, rounds: u32, iterations: u32, with_tests: bool) -> Result<(), String> {
     let package = package_name(dir)?;
     // A fixture (tests/goliath_fixture.move) replaces constructor discovery: its setup, actions and teardown drive the
     // package, and the traces still record the package's own calls.
@@ -241,10 +253,32 @@ fn fuzz(dir: &Path, rounds: u32, iterations: u32) -> Result<(), String> {
     }
     // Start from a clean trace directory so old runs don't mix in.
     let _ = std::fs::remove_dir_all(dir.join("traces"));
+    // The package's own tests run first and their traces are set aside: a later full run would rerun the harness too,
+    // overwriting the fuzz traces of the same name.
+    let own_tests = dir.join("goliath_test_traces");
+    if with_tests {
+        let _ = std::fs::remove_dir_all(&own_tests);
+        let out = sui().args(["move", "test", "--trace"]).current_dir(dir).output().map_err(|e| format!("running sui: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !text.contains("Running Move unit tests") {
+            return Err(format!("the package's tests didn't run:\n{text}{}", String::from_utf8_lossy(&out.stderr)));
+        }
+        std::fs::rename(dir.join("traces"), &own_tests).map_err(|e| format!("setting the tests' traces aside: {e}"))?;
+        let mut kept = 0;
+        for entry in std::fs::read_dir(&own_tests).map_err(|e| e.to_string())?.flatten() {
+            if entry.file_name().to_string_lossy().contains("goliath_fuzz") {
+                let _ = std::fs::remove_file(entry.path());
+            } else {
+                kept += 1;
+            }
+        }
+        // A failing test still leaves a trace of what ran; it just means the package's own suite is red.
+        let failed = text.lines().filter(|l| l.starts_with("[ FAIL") && !l.contains("goliath_fuzz")).count();
+        eprintln!("goliath: traced {kept} of the package's own tests{}", if failed > 0 { format!(" ({failed} failed)") } else { String::new() });
+    }
     let mut aborted_rounds = 0;
     for round in 1..=rounds {
-        // SUI_BIN picks the Sui CLI (a package may need a newer one than the default `sui` on PATH).
-        let out = Command::new(std::env::var("SUI_BIN").unwrap_or_else(|_| "sui".into()))
+        let out = sui()
             .args(["move", "test", "goliath_sequence", "--trace", "--rand-num-iters", &iterations.to_string()])
             .current_dir(dir)
             .output()
@@ -260,7 +294,18 @@ fn fuzz(dir: &Path, rounds: u32, iterations: u32) -> Result<(), String> {
         }
     }
     eprintln!("goliath: {rounds} rounds ({aborted_rounds} ended early by an abort)");
+    if with_tests {
+        for entry in std::fs::read_dir(&own_tests).map_err(|e| e.to_string())?.flatten() {
+            std::fs::rename(entry.path(), dir.join("traces").join(entry.file_name())).map_err(|e| format!("adding the tests' traces: {e}"))?;
+        }
+        let _ = std::fs::remove_dir_all(&own_tests);
+    }
     trace(dir, None)
+}
+
+/// The Sui CLI: SUI_BIN, or `sui` on PATH (a package may need a newer one than the default).
+fn sui() -> Command {
+    Command::new(std::env::var("SUI_BIN").unwrap_or_else(|_| "sui".into()))
 }
 
 fn trace(dir: &Path, out: Option<PathBuf>) -> Result<(), String> {

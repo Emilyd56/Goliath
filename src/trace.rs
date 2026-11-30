@@ -89,6 +89,8 @@ struct Open {
 pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut Stats) -> Result<(), String> {
     let mut open: Vec<Open> = Vec::new();
     let mut last_pop: Option<u64> = None;
+    // Open `tx_context::sender` frames: their return is the real sender.
+    let mut sender_frames: BTreeSet<u64> = BTreeSet::new();
     for (n, line) in trace.lines().enumerate() {
         if n == 0 || line.is_empty() {
             continue; // the {"version": N} header
@@ -97,6 +99,9 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
         if let Some(f) = event.get("OpenFrame").map(|o| &o["frame"]) {
             let module = f["module"]["name"].as_str().unwrap_or_default();
             let function = f["function_name"].as_str().unwrap_or_default();
+            if module == "tx_context" && function == "sender" {
+                sender_frames.insert(f["frame_id"].as_u64().unwrap_or_default());
+            }
             if !sig.modules.contains(module) {
                 continue;
             }
@@ -132,6 +137,18 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
             last_pop = pop["RuntimeValue"]["value"]["value"].as_u64().filter(|_| pop["RuntimeValue"]["value"]["type"] == "U64");
         } else if let Some(close) = event.get("CloseFrame") {
             let id = close["frame_id"].as_u64().unwrap_or_default();
+            if sender_frames.remove(&id) {
+                let ret = &close["return_"][0]["RuntimeValue"]["value"];
+                if let (Some(call), Some(addr)) = (open.last_mut(), ret["value"].as_str().filter(|_| ret["type"] == "Address")) {
+                    let v = Value::Address(short_address(addr));
+                    for (var, val) in call.pre.iter_mut().chain(call.fixed.iter_mut()) {
+                        if var.name == "sender" && *val == Value::Missing {
+                            *val = v.clone();
+                        }
+                    }
+                }
+                continue;
+            }
             if open.last().map(|c| c.frame_id) != Some(id) {
                 continue;
             }
@@ -139,6 +156,15 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
             let mut post = call.fixed.clone();
             for (name, _, now) in &call.muts {
                 post.extend(flatten(name, now));
+            }
+            // A `&mut TxContext` is in `muts`, so its flattened `sender` is the placeholder again: use the one found.
+            let sender = call.pre.iter().find(|(v, _)| v.name == "sender").map(|(_, val)| val.clone());
+            if let Some(s) = sender {
+                for (var, val) in post.iter_mut() {
+                    if var.name == "sender" {
+                        *val = s.clone();
+                    }
+                }
             }
             let mut returns = Vec::new();
             for (i, r) in close["return_"].as_array().into_iter().flatten().enumerate() {
@@ -199,8 +225,9 @@ fn flatten(name: &str, v: &Json) -> Vec<(Var, Value)> {
             let s = &v["value"];
             let ty = &s["type_"];
             if ty["module"] == "tx_context" && ty["name"] == "TxContext" {
-                let sender = s["fields"].as_array().into_iter().flatten().find(|f| f[0] == "sender").map(|f| &f[1]);
-                return sender.map(|s| flatten("sender", s)).unwrap_or_default();
+                // The struct's `sender` field is a placeholder: current Sui answers `ctx.sender()` natively. The value
+                // is filled in from the return of `tx_context::sender` when the function asks (see `convert`).
+                return vec![(Var { name: "sender".into(), move_type: "address".into(), rep: Rep::Str, kind: Kind::Param }, Value::Missing)];
             }
             let mut out = Vec::new();
             for field in s["fields"].as_array().into_iter().flatten() {
@@ -315,6 +342,27 @@ mod tests {
         convert(&trace, &sig(), &mut w, &mut stats).unwrap();
         assert_eq!((stats.returned, stats.aborted), (0, 1));
         assert!(w.finish().contains("toy.vault.deposit():::ABORT\nthis_invocation_nonce\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\namount\n500\n1\nabort_code\n1\n1\n"));
+    }
+
+    #[test]
+    fn sender_comes_from_tx_context_sender_not_the_struct() {
+        let mut s = sig();
+        s.params.insert(("vault".into(), "withdraw".into()), vec!["v".into(), "ctx".into()]);
+        let ctx = json!({"type": "Struct", "value": {"type_": {"module": "tx_context", "name": "TxContext"}, "fields": [
+            ["sender", {"type": "Address", "value": "0000"}]]}});
+        let trace = lines(&[
+            json!({"OpenFrame": {"frame": {"frame_id": 4, "function_name": "withdraw", "module": {"name": "vault"},
+                "parameters": [{"MutRef": {"location": {"Local": [0, 1]}, "snapshot": vault(10)}}, {"ImmRef": {"location": {"Local": [0, 2]}, "snapshot": ctx}}]}}}),
+            json!({"OpenFrame": {"frame": {"frame_id": 5, "function_name": "sender", "module": {"name": "tx_context"}, "parameters": []}}}),
+            json!({"CloseFrame": {"frame_id": 5, "return_": [{"RuntimeValue": {"value": {"type": "Address", "value": "00000000000000000000000000000000000000000000000000000000000a11ce"}}}]}}),
+            json!({"CloseFrame": {"frame_id": 4, "return_": []}}),
+        ]);
+        let mut w = DtraceWriter::new();
+        let mut stats = Stats::default();
+        convert(&trace, &s, &mut w, &mut stats).unwrap();
+        let t = w.finish();
+        assert!(t.contains("toy.vault.withdraw():::ENTER\nthis_invocation_nonce\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\nsender\n\"0xa11ce\"\n1\n"), "{t}");
+        assert!(!t.contains("sender\n\"0x0\""));
     }
 
     #[test]

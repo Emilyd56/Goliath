@@ -140,11 +140,15 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
             let id = close["frame_id"].as_u64().unwrap_or_default();
             if sender_frames.remove(&id) {
                 let ret = &close["return_"][0]["RuntimeValue"]["value"];
-                if let (Some(call), Some(addr)) = (open.last_mut(), ret["value"].as_str().filter(|_| ret["type"] == "Address")) {
+                // One transaction, one sender: every open call still waiting for it gets it, not only the innermost.
+                // (`set_per_trade` reads it through a private `only_owner`, so the outer call never asks itself.)
+                if let Some(addr) = ret["value"].as_str().filter(|_| ret["type"] == "Address") {
                     let v = Value::Address(short_address(addr));
-                    for (var, val) in call.pre.iter_mut().chain(call.fixed.iter_mut()) {
-                        if var.name == "sender" && *val == Value::Missing {
-                            *val = v.clone();
+                    for call in open.iter_mut() {
+                        for (var, val) in call.pre.iter_mut().chain(call.fixed.iter_mut()) {
+                            if var.name == "sender" && *val == Value::Missing {
+                                *val = v.clone();
+                            }
                         }
                     }
                 }
@@ -426,6 +430,30 @@ mod tests {
         let v = deref(&root, &loc);
         let names: Vec<String> = flatten("v", v).into_iter().map(|(var, _)| var.name).collect();
         assert_eq!(names, ["v.owner", "v.balance"]);
+    }
+
+    #[test]
+    fn an_outer_call_gets_the_sender_an_inner_helper_read() {
+        let mut s = sig();
+        s.params.insert(("vault".into(), "set".into()), vec!["v".into(), "ctx".into()]);
+        s.params.insert(("vault".into(), "only_owner".into()), vec!["v".into(), "ctx".into()]);
+        let ctx = json!({"type": "Struct", "value": {"type_": {"module": "tx_context", "name": "TxContext"}, "fields": []}});
+        let open = |id: u64, f: &str| json!({"OpenFrame": {"frame": {"frame_id": id, "function_name": f, "module": {"name": "vault"},
+            "parameters": [{"ImmRef": {"location": {"Local": [0, 1]}, "snapshot": vault(10)}}, {"ImmRef": {"location": {"Local": [0, 2]}, "snapshot": ctx}}]}}});
+        let trace = lines(&[
+            open(1, "set"),
+            open(2, "only_owner"),
+            json!({"OpenFrame": {"frame": {"frame_id": 3, "function_name": "sender", "module": {"name": "tx_context"}, "parameters": []}}}),
+            json!({"CloseFrame": {"frame_id": 3, "return_": [{"RuntimeValue": {"value": {"type": "Address", "value": "00000000000000000000000000000000000000000000000000000000000a11ce"}}}]}}),
+            json!({"CloseFrame": {"frame_id": 2, "return_": []}}),
+            json!({"CloseFrame": {"frame_id": 1, "return_": []}}),
+        ]);
+        let mut w = DtraceWriter::new();
+        let mut stats = Stats::default();
+        convert(&trace, &s, &mut w, &mut stats).unwrap();
+        let t = w.finish();
+        // The inner call closes first and is record 1; the outer one is record 2.
+        assert!(t.contains("toy.vault.set():::ENTER\nthis_invocation_nonce\n2\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\nsender\n\"0xa11ce\"\n1\n"), "{t}");
     }
 
     #[test]

@@ -15,3 +15,5 @@ Cargo.lock
 # System specific files
 .DS_Store
 Thumbs.db 
+# Move build output
+build/

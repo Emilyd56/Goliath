@@ -1,0 +1,6 @@
+[package]
+name = "toy_vault"
+edition = "2024"
+
+[addresses]
+toy_vault = "0x0"

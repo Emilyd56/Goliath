@@ -1,0 +1,289 @@
+# Goliath report: spend_box
+
+Candidates come from Daikon on fuzzing traces; only what the Sui Prover proved is in the specs.
+
+## Proven postconditions (29)
+
+What holds whenever the function returns.
+
+- `box::create` goliath#1: `return0.owner == orig(sender)`
+- `box::create` goliath#2: `return0.spender == orig(spender)`
+- `box::create` goliath#3: `return0.limit == orig(limit)`
+- `box::create` goliath#7: `return0.spent == 0`
+- `box::raise_limit` goliath#11: `b.owner == orig(b.owner)`
+- `box::raise_limit` goliath#12: `b.owner == orig(sender)`
+- `box::raise_limit` goliath#13: `b.spender == orig(b.spender)`
+- `box::raise_limit` goliath#14: `b.limit == orig(limit)`
+- `box::raise_limit` goliath#15: `b.spent == orig(b.spent)`
+- `box::raise_limit` goliath#21: `b.limit >= orig(b.limit)`
+- `box::raise_limit` goliath#25: `b.limit + b.spent - orig(sum(b.spent,limit)) == 0`
+- `box::refill` goliath#43: `b.owner == orig(b.owner)`
+- `box::refill` goliath#44: `b.spender == orig(b.spender)`
+- `box::refill` goliath#45: `b.limit == orig(b.limit)`
+- `box::refill` goliath#46: `b.spent == orig(b.spent)`
+- `box::refill` goliath#51: `b.limit + b.spent - orig(sum(b.limit,b.spent)) == 0`
+- `box::spend` goliath#56: `b.owner == orig(b.owner)`
+- `box::spend` goliath#57: `b.spender == orig(b.spender)`
+- `box::spend` goliath#58: `b.spender == orig(sender)`
+- `box::spend` goliath#59: `b.limit == orig(b.limit)`
+- `box::spend` goliath#60: `return0.value == orig(amount)`
+- `box::spend` goliath#64: `b.limit >= b.spent`
+- `box::spend` goliath#66: `b.limit >= return0.value`
+- `box::spend` goliath#68: `b.limit >= orig(b.spent)`
+- `box::spend` goliath#69: `b.spent >= return0.value`
+- `box::spend` goliath#71: `b.spent >= orig(b.spent)`
+- `box::spend` goliath#73: `b.spent - return0.value - orig(b.spent) == 0`
+- `box::spend` goliath#74: `b.spent == orig(sum(amount,b.spent))`
+- `box::spend` goliath#75: `b.limit + return0.value - orig(sum(amount,b.limit)) == 0`
+
+## When each function aborts
+
+- `box::create`: proven never to abort
+- `box::raise_limit`: proven to abort exactly when one of these is false: `b.owner == sender` (goliath#26), `b.limit <= limit` (goliath#33)
+- `box::refill`: not fully described. It can abort at `/root/.move/https___github_com_asymptotic-code_sui_git_next/crates/sui-framework/packages/sui-framework/sources/balance.move:81` in a way no candidate covers, so its spec keeps `ignore_abort`. A condition for that abort never held on every fuzzed call, or isn't translatable yet.
+- `box::spend`: not fully described. It can abort at `package/sources/box.move:35` in a way no candidate covers, so its spec keeps `ignore_abort`. A condition for that abort never held on every fuzzed call, or isn't translatable yet.
+
+## Refuted by the prover
+
+True on every fuzzed run, false in general: the fuzzer never reached the counterexample. For an abort condition, that means some call succeeds while it is false.
+
+- `box::create` goliath#4 (postcondition): `return0.owner == "0xa11ce"` (round 1)
+- `box::create` goliath#5 (postcondition): `return0.spender == "0xb0b"` (round 1)
+- `box::create` goliath#6 (postcondition): `return0.limit == 500` (round 1)
+- `box::create` goliath#8 (abort condition): `spender == "0xb0b"` (round 5)
+- `box::create` goliath#9 (abort condition): `limit == 500` (round 5)
+- `box::create` goliath#10 (abort condition): `sender == "0xa11ce"` (round 5)
+- `box::raise_limit` goliath#16 (postcondition): `b.owner == "0xa11ce"` (round 1)
+- `box::raise_limit` goliath#17 (postcondition): `b.spender == "0xb0b"` (round 1)
+- `box::raise_limit` goliath#18 (postcondition): `b.limit > b.spent` (round 1)
+- `box::raise_limit` goliath#19 (postcondition): `b.limit >= b.spent` (round 2)
+- `box::raise_limit` goliath#20 (postcondition): `b.limit > orig(b.limit)` (round 1)
+- `box::raise_limit` goliath#22 (postcondition): `b.spent < orig(b.limit)` (round 2)
+- `box::raise_limit` goliath#23 (postcondition): `b.spent <= orig(b.limit)` (round 3)
+- `box::raise_limit` goliath#24 (postcondition): `b.limit - orig(sum(b.limit,limit)) + 500 == 0` (round 1)
+- `box::raise_limit` goliath#27 (abort condition): `b.owner == "0xa11ce"` (round 5)
+- `box::raise_limit` goliath#28 (abort condition): `b.spender == "0xb0b"` (round 5)
+- `box::raise_limit` goliath#29 (abort condition): `b.limit == 500` (round 5)
+- `box::raise_limit` goliath#30 (abort condition): `b.limit > b.spent` (round 5)
+- `box::raise_limit` goliath#31 (abort condition): `b.limit >= b.spent` (round 6)
+- `box::raise_limit` goliath#32 (abort condition): `b.limit < limit` (round 5)
+- `box::raise_limit` goliath#34 (abort condition): `b.spent < limit` (round 6)
+- `box::raise_limit` goliath#35 (abort condition): `b.spent <= limit` (round 7)
+- `box::raise_limit` goliath#36 (abort condition): `b.limit < sum(b.spent,limit)` (round 6)
+- `box::raise_limit` goliath#38 (abort condition): `b.spent < sum(b.limit,b.spent)` (round 6)
+- `box::raise_limit` goliath#39 (abort condition): `b.spent < sum(b.limit,limit)` (round 7)
+- `box::raise_limit` goliath#40 (abort condition): `b.spent <= sum(b.limit,limit)` (round 8)
+- `box::raise_limit` goliath#41 (abort condition): `limit > sum(b.limit,b.spent)` (round 6)
+- `box::raise_limit` goliath#42 (abort condition): `limit >= sum(b.limit,b.spent)` (round 7)
+- `box::refill` goliath#47 (postcondition): `b.owner == "0xa11ce"` (round 1)
+- `box::refill` goliath#48 (postcondition): `b.spender == "0xb0b"` (round 1)
+- `box::refill` goliath#49 (postcondition): `b.limit > b.spent` (round 1)
+- `box::refill` goliath#50 (postcondition): `b.limit >= b.spent` (round 2)
+- `box::refill` goliath#52 (abort condition): `b.owner == "0xa11ce"` (round 5)
+- `box::refill` goliath#53 (abort condition): `b.spender == "0xb0b"` (round 5)
+- `box::refill` goliath#54 (abort condition): `b.limit > b.spent` (round 5)
+- `box::spend` goliath#61 (postcondition): `b.owner == "0xa11ce"` (round 1)
+- `box::spend` goliath#62 (postcondition): `b.spender == "0xb0b"` (round 1)
+- `box::spend` goliath#63 (postcondition): `b.limit > b.spent` (round 1)
+- `box::spend` goliath#65 (postcondition): `b.limit > return0.value` (round 2)
+- `box::spend` goliath#67 (postcondition): `b.limit > orig(b.spent)` (round 2)
+- `box::spend` goliath#70 (postcondition): `b.spent > orig(b.spent)` (round 1)
+- `box::spend` goliath#72 (postcondition): `return0.value != orig(b.spent)` (round 1)
+- `box::spend` goliath#77 (abort condition): `b.owner == "0xa11ce"` (round 5)
+- `box::spend` goliath#78 (abort condition): `b.spender == "0xb0b"` (round 5)
+- `box::spend` goliath#79 (abort condition): `b.limit > b.spent` (round 5)
+- `box::spend` goliath#81 (abort condition): `b.limit > amount` (round 5)
+- `box::spend` goliath#83 (abort condition): `b.spent != amount` (round 5)
+
+## Implied by the others
+
+Proven abort conditions left out of the spec: the function stays fully described without them.
+
+- `box::raise_limit` goliath#37: `b.limit <= sum(b.spent,limit)`
+
+## Didn't compile
+
+
+## Not translated
+
+- `box::create`: `funds.value == return0.funds.value` (funds is passed by value; its fields aren't readable after the call)
+- `box::create`: `funds.value == orig(funds.value)` (funds is passed by value; its fields aren't readable after the call)
+- `box::create`: `funds.value == 300` (funds is passed by value; its fields aren't readable after the call)
+- `box::create`: `return0.owner < return0.spender` (orders addresses (only equality means anything for them))
+- `box::create`: `return0.owner <= return0.spender` (orders addresses (only equality means anything for them))
+- `box::create`: `funds.value == 300` (funds is passed by value; its fields aren't readable after the call)
+- `box::create`: `spender > sender` (orders addresses (only equality means anything for them))
+- `box::create`: `spender >= sender` (orders addresses (only equality means anything for them))
+- `box::create`: `sum(funds.value,limit) == 800` (funds is passed by value; its fields aren't readable after the call)
+- `box::raise_limit`: `b.funds.value == orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.owner < b.spender` (orders addresses (only equality means anything for them))
+- `box::raise_limit`: `b.owner <= b.spender` (orders addresses (only equality means anything for them))
+- `box::raise_limit`: `b.funds.value != b.limit` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value > b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value >= b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value != orig(b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value - orig(sum(b.funds.value,b.limit)) + 500 == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value != orig(sum(b.limit,b.spent))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value != orig(sum(b.spent,limit))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.limit != orig(sum(b.funds.value,b.limit))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.limit != orig(sum(b.funds.value,b.spent))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value + b.limit - orig(sum(b.funds.value,limit)) == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value + b.spent - orig(sum(b.funds.value,b.spent)) == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value - orig(sum(b.funds.value,b.spent)) + orig(sum(b.limit,b.spent)) - 500 == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.limit + orig(sum(b.funds.value,b.limit)) - orig(sum(b.funds.value,limit)) - 500 == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.spent + orig(sum(b.funds.value,b.limit)) - orig(sum(b.funds.value,b.spent)) - 500 == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.owner < b.spender` (orders addresses (only equality means anything for them))
+- `box::raise_limit`: `b.owner <= b.spender` (orders addresses (only equality means anything for them))
+- `box::raise_limit`: `b.funds.value != b.limit` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value > b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value >= b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value != limit` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value <= sum(b.funds.value,b.spent)` (true for any unsigned values)
+- `box::raise_limit`: `b.funds.value < sum(b.funds.value,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value != sum(b.limit,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value < sum(b.limit,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value <= sum(b.limit,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value != sum(b.spent,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.limit < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.limit != sum(b.funds.value,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.limit < sum(b.funds.value,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.limit <= sum(b.funds.value,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.spent < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.spent <= sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.spent < sum(b.funds.value,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.spent <= sum(b.funds.value,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `limit != sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `limit != sum(b.funds.value,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `sum(b.funds.value,b.limit) != sum(b.spent,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `sum(b.funds.value,b.spent) < sum(b.limit,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `sum(b.funds.value,b.spent) <= sum(b.limit,limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `sum(b.funds.value,limit) > sum(b.limit,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `sum(b.funds.value,limit) >= sum(b.limit,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::raise_limit`: `b.funds.value + b.spent - sum(b.funds.value,b.spent) == 0` (true for any unsigned values)
+- `box::raise_limit`: `sum(b.funds.value,b.limit) - sum(b.funds.value,b.spent) + sum(b.limit,b.spent) - 1000 == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `more.value == orig(more.value)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value >= 1` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.spent >= 0` (true for any unsigned values)
+- `box::refill`: `more.value < b.funds.value` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value <= b.funds.value` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value < b.limit` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value <= b.limit` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.owner < b.spender` (orders addresses (only equality means anything for them))
+- `box::refill`: `b.owner <= b.spender` (orders addresses (only equality means anything for them))
+- `box::refill`: `b.funds.value != b.limit` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value != b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value > orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value >= orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit != orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.spent != orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `more.value - b.funds.value + orig(b.funds.value) == 0` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.funds.value == orig(sum(b.funds.value,more.value))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value != orig(sum(b.limit,b.spent))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value != orig(sum(b.limit,more.value))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value != orig(sum(b.spent,more.value))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit != orig(sum(b.funds.value,b.spent))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit != orig(sum(b.spent,more.value))` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value + b.limit - orig(sum(b.limit,more.value)) == 0` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value + b.spent - orig(sum(b.spent,more.value)) == 0` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.spent >= 0` (true for any unsigned values)
+- `box::refill`: `more.value >= 1` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.owner < b.spender` (orders addresses (only equality means anything for them))
+- `box::refill`: `b.owner <= b.spender` (orders addresses (only equality means anything for them))
+- `box::refill`: `b.funds.value != b.limit` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value != b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit > more.value` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.limit >= more.value` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `sum(b.spent,more.value) >= 1` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.funds.value < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value < sum(b.funds.value,more.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value != sum(b.limit,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value != sum(b.limit,more.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit != sum(b.funds.value,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit != sum(b.funds.value,more.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.limit != sum(b.spent,more.value)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.spent < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.spent <= sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.spent != sum(b.funds.value,more.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.spent < sum(b.limit,more.value)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `b.spent <= sum(b.limit,more.value)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value < sum(b.funds.value,b.limit)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value <= sum(b.funds.value,b.limit)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value < sum(b.limit,b.spent)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `more.value <= sum(b.limit,b.spent)` (more is passed by value; its fields aren't readable after the call)
+- `box::refill`: `sum(b.funds.value,b.limit) > sum(b.spent,more.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `sum(b.funds.value,b.limit) >= sum(b.spent,more.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `sum(b.funds.value,b.spent) != sum(b.limit,more.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `sum(b.funds.value,more.value) != sum(b.limit,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::refill`: `b.funds.value + b.limit - sum(b.funds.value,b.limit) == 0` (true for any unsigned values)
+- `box::share`: `b.owner == orig(b.owner)` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.spender == orig(b.spender)` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.funds.value == orig(b.funds.value)` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.limit == orig(b.limit)` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.spent == orig(b.spent)` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.owner == "0xa11ce"` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.spender == "0xb0b"` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.funds.value == 300` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.limit == 500` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.spent == 0` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.owner < b.spender` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.owner <= b.spender` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.funds.value == orig(sum(b.funds.value,b.spent))` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.limit == orig(sum(b.limit,b.spent))` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.owner == "0xa11ce"` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.spender == "0xb0b"` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.funds.value == 300` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.limit == 500` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.spent == 0` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.owner < b.spender` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `b.owner <= b.spender` (b is passed by value; its fields aren't readable after the call)
+- `box::share`: `sum(b.funds.value,b.limit) == 800` (b is passed by value; its fields aren't readable after the call)
+- `box::spend`: `b.owner < b.spender` (orders addresses (only equality means anything for them))
+- `box::spend`: `b.owner <= b.spender` (orders addresses (only equality means anything for them))
+- `box::spend`: `b.funds.value != b.limit` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != return0.value` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value < orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value <= orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != orig(b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.limit != orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.spent != orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `return0.value < orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `return0.value <= orig(b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value + return0.value - orig(b.funds.value) == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != orig(sum(amount,b.limit))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != orig(sum(b.limit,b.spent))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.limit != orig(sum(amount,b.funds.value))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.limit != orig(sum(b.funds.value,b.spent))` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value + b.spent - orig(sum(b.funds.value,b.spent)) == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value + 2 * return0.value - orig(sum(amount,b.funds.value)) == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value - 2 * orig(b.funds.value) + orig(sum(amount,b.funds.value)) == 0` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.spent >= 0` (true for any unsigned values)
+- `box::spend`: `b.owner < b.spender` (orders addresses (only equality means anything for them))
+- `box::spend`: `b.owner <= b.spender` (orders addresses (only equality means anything for them))
+- `box::spend`: `b.funds.value != b.limit` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value > b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value >= b.spent` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value > amount` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value >= amount` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value < sum(amount,b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != sum(amount,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != sum(amount,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value != sum(b.limit,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.limit != sum(amount,b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.limit < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.limit != sum(b.funds.value,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.spent < sum(amount,b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.spent <= sum(amount,b.funds.value)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.spent < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.spent <= sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `amount < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `amount <= sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `amount < sum(b.funds.value,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `amount <= sum(b.funds.value,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `sum(amount,b.funds.value) != sum(b.limit,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `sum(amount,b.limit) != sum(b.funds.value,b.spent)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `sum(amount,b.spent) < sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `sum(amount,b.spent) <= sum(b.funds.value,b.limit)` (b.funds.value is a nested field; Goliath reads one level through accessors)
+- `box::spend`: `b.funds.value + b.limit - sum(b.funds.value,b.limit) == 0` (true for any unsigned values)

@@ -1,0 +1,9 @@
+[package]
+name = "spend_box_specs"
+edition = "2024"
+
+[dependencies]
+spend_box = { local = "package" }
+
+[addresses]
+spend_box_specs = "0x0"

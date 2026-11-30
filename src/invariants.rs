@@ -224,6 +224,36 @@ impl Invariant {
         }
     }
 
+    /// A canonical form, so restatements of one fact compare equal: like terms combined over `lhs - rhs` (recorded
+    /// sums already expanded), `>`/`>=` flipped to `<`/`<=`, and an equation's sign fixed by its first term. Address
+    /// comparisons keep their text.
+    pub fn canonical(&self) -> String {
+        if self.lhs.string.is_some() || self.rhs.string.is_some() {
+            return self.text.clone();
+        }
+        let mut diff: BTreeMap<Term, i128> = BTreeMap::new();
+        for (c, t) in &self.lhs.terms {
+            *diff.entry(t.clone()).or_default() += c;
+        }
+        for (c, t) in &self.rhs.terms {
+            *diff.entry(t.clone()).or_default() -= c;
+        }
+        let mut k = self.lhs.constant - self.rhs.constant;
+        let mut terms: Vec<(Term, i128)> = diff.into_iter().filter(|(_, c)| *c != 0).collect();
+        let mut cmp = self.cmp;
+        if matches!(cmp, Cmp::Gt | Cmp::Ge) {
+            cmp = if cmp == Cmp::Gt { Cmp::Lt } else { Cmp::Le };
+            terms.iter_mut().for_each(|(_, c)| *c = -*c);
+            k = -k;
+        }
+        if matches!(cmp, Cmp::Eq | Cmp::Ne) && terms.first().is_some_and(|(_, c)| *c < 0) {
+            terms.iter_mut().for_each(|(_, c)| *c = -*c);
+            k = -k;
+        }
+        let body: Vec<String> = terms.iter().map(|(t, c)| format!("{c}*{}{}", if t.orig { "orig:" } else { "" }, t.name)).collect();
+        format!("{} {:?} {}", body.join(" + "), cmp, -k)
+    }
+
     /// `a < b` → `a <= b`, `a > b` → `a >= b`: the version that survives when the fuzzer never hit the boundary.
     pub fn weakened(&self) -> Option<Invariant> {
         let cmp = match self.cmp {
@@ -308,6 +338,18 @@ Exiting Daikon.
         assert!(t("v.cap < sum(v.balance,v.cap) + 1"));
         assert!(!t("v.cap >= sum(amount,v.balance)"));
         assert!(!t("v.balance <= v.cap"));
+    }
+
+    #[test]
+    fn restatements_share_a_canonical_form() {
+        let c = |s: &str| match parse_invariant(s) {
+            Parsed::Ok(i) => i.canonical(),
+            _ => panic!("{s}"),
+        };
+        assert_eq!(c("v.cap + orig(amount) - orig(sum(amount,v.cap)) == 0"), c("v.cap == orig(v.cap)"));
+        assert_eq!(c("b.spent == orig(sum(amount,b.spent))"), c("b.spent - orig(b.spent) - orig(amount) == 0"));
+        assert_eq!(c("a <= b"), c("b >= a"));
+        assert_ne!(c("a <= b"), c("a < b"));
     }
 
     #[test]

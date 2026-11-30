@@ -84,11 +84,18 @@ pub fn candidates(pkg: &Package, report: &Report, types: &Types) -> SpecSet {
         let Some(f) = pkg.functions.iter().find(|f| f.module == module && &f.name == function) else { continue };
         let tys = types.get(&(module_path.clone(), function.clone())).cloned().unwrap_or_default();
         for (point, kind) in [(Point::Exit, Kind::Ensures), (Point::Enter, Kind::Asserts)] {
-            for p in inv.points.get(&point).into_iter().flatten() {
-                let Parsed::Ok(original) = p else { continue };
-                // Recorded sums are for abort conditions (cap checks); Daikon finds three-variable equations after a
-                // call without them, so postconditions over sums only restate others.
-                if kind == Kind::Ensures && original.text.contains("sum(") {
+            // Plain invariants first, so of two restatements of one fact the one without recorded sums is kept.
+            let mut invs: Vec<&Invariant> = inv.points.get(&point).into_iter().flatten().filter_map(|p| if let Parsed::Ok(i) = p { Some(i) } else { None }).collect();
+            invs.sort_by_key(|i| i.text.contains("sum("));
+            let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for original in invs {
+                // Restatements (Daikon often writes one fact several ways once sums are recorded) are dropped.
+                if !seen.insert(original.canonical()) {
+                    continue;
+                }
+                // After a call, recorded sums matter in equations (Daikon may write `spent == orig(sum(amount,spent))`
+                // instead of the plain three-term one); inequalities over them only follow from the plain facts.
+                if kind == Kind::Ensures && original.text.contains("sum(") && !matches!(original.cmp, Cmp::Eq | Cmp::Ne) {
                     continue;
                 }
                 if original.trivially_true() {
@@ -98,7 +105,8 @@ pub fn candidates(pkg: &Package, report: &Report, types: &Types) -> SpecSet {
                 // A strict inequality also gets its non-strict twin: the fuzzer may simply never have hit the boundary
                 // (withdrawing the whole balance), and the prover keeps whichever is true.
                 // (The twin is skipped when it says nothing: `a < a + b` means b > 0, but `a <= a + b` is always true.)
-                for i in std::iter::once(original.clone()).chain(original.weakened().filter(|w| !w.trivially_true())) {
+                let twin = original.weakened().filter(|w| !w.trivially_true() && seen.insert(w.canonical()));
+                for i in std::iter::once(original.clone()).chain(twin) {
                     match render(&i, f, pkg, &tys) {
                         Ok(expr) if is_tautology(&expr) => set.skipped.push((format!("{module}::{function}"), i.text.clone(), "always true (an immutable reference doesn't change)".into())),
                         Ok(expr) => {
@@ -171,6 +179,11 @@ fn term_expr(t: &Term, f: &Function, pkg: &Package, tys: &BTreeMap<String, Strin
     }
     // The struct this field belongs to: the parameter's type, or the function's return type.
     let owner_ty = if head == "return0" { f.returns.clone() } else { f.params.iter().find(|(n, _)| n == head).map(|(_, t)| t.trim_start_matches("&mut ").trim_start_matches('&').trim().to_string()).unwrap_or_default() };
+    // Sui's Balance<T> and Coin<T> read their amount through `.value()`.
+    let bare = owner_ty.rsplit("::").next().unwrap_or(&owner_ty);
+    if field == "value" && (bare.starts_with("Balance<") || bare.starts_with("Coin<")) {
+        return Ok((format!("{base}.value()"), false));
+    }
     let has_accessor = pkg.functions.iter().any(|g| g.name == field && g.params.len() == 1 && g.params[0].1.trim_start_matches('&').trim() == owner_ty);
     if !has_accessor {
         return Err(format!("reading {field} needs a public accessor `{field}(&{owner_ty})` (or a #[test_only] one)"));
@@ -224,6 +237,9 @@ fn render(i: &Invariant, f: &Function, pkg: &Package, tys: &BTreeMap<String, Str
     let (b, b_addr) = side(&i.rhs)?;
     if a_addr != b_addr {
         return Err("compares an address with a number".into());
+    }
+    if a_addr && !matches!(i.cmp, Cmp::Eq | Cmp::Ne) {
+        return Err("orders addresses (only equality means anything for them)".into());
     }
     Ok(match i.cmp {
         Cmp::Eq => format!("{a} == {b}"),

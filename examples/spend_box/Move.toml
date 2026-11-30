@@ -1,0 +1,6 @@
+[package]
+name = "spend_box"
+edition = "2024"
+
+[addresses]
+spend_box = "0x0"

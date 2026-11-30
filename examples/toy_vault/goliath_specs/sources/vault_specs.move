@@ -7,42 +7,45 @@ use toy_vault::vault::{Self, Vault};
 
 #[mode(spec), ext(spec(prove, target = toy_vault::vault::deposit))]
 fun deposit_spec(v: &mut Vault, amount: u64) {
-    asserts(v.cap().to_int().gte(amount.to_int().add(v.balance().to_int()))); // goliath#35: v.cap >= sum(amount,v.balance)
+    asserts(v.cap().to_int().gte(amount.to_int().add(v.balance().to_int()))); // goliath#37: v.cap >= sum(amount,v.balance)
     let old_v = clone!(v);
     vault::deposit(v, amount);
-    ensures(v.owner() == old_v.owner()); // goliath#15: v.owner == orig(v.owner)
-    ensures(v.cap().to_int() == old_v.cap().to_int()); // goliath#16: v.cap == orig(v.cap)
-    ensures(v.balance().to_int().lte(v.cap().to_int())); // goliath#18: v.balance <= v.cap
-    ensures(v.balance().to_int().gte(old_v.balance().to_int())); // goliath#20: v.balance >= orig(v.balance)
-    ensures(v.balance().to_int().gte(amount.to_int())); // goliath#21: v.balance >= orig(amount)
-    ensures(v.cap().to_int().gte(old_v.balance().to_int())); // goliath#23: v.cap >= orig(v.balance)
-    ensures(v.cap().to_int().gte(amount.to_int())); // goliath#24: v.cap >= orig(amount)
-    ensures(v.balance().to_int().sub(old_v.balance().to_int()).sub(amount.to_int()) == 0u256.to_int()); // goliath#25: v.balance - orig(v.balance) - orig(amount) == 0
+    ensures(v.owner() == old_v.owner()); // goliath#17: v.owner == orig(v.owner)
+    ensures(v.cap().to_int() == old_v.cap().to_int()); // goliath#18: v.cap == orig(v.cap)
+    ensures(v.balance().to_int().lte(v.cap().to_int())); // goliath#20: v.balance <= v.cap
+    ensures(v.balance().to_int().gte(old_v.balance().to_int())); // goliath#22: v.balance >= orig(v.balance)
+    ensures(v.balance().to_int().gte(amount.to_int())); // goliath#23: v.balance >= orig(amount)
+    ensures(v.cap().to_int().gte(old_v.balance().to_int())); // goliath#25: v.cap >= orig(v.balance)
+    ensures(v.cap().to_int().gte(amount.to_int())); // goliath#26: v.cap >= orig(amount)
+    ensures(v.balance().to_int().sub(old_v.balance().to_int()).sub(amount.to_int()) == 0u256.to_int()); // goliath#27: v.balance - orig(v.balance) - orig(amount) == 0
 }
 
 #[mode(spec), ext(spec(prove, target = toy_vault::vault::new))]
 fun new_spec(cap: u64, ctx: &mut TxContext): Vault {
     let result = vault::new(cap, ctx);
-    ensures(result.owner() == ctx.sender()); // goliath#42: return0.owner == orig(sender)
-    ensures(result.cap().to_int() == cap.to_int()); // goliath#43: return0.cap == orig(cap)
-    ensures(result.balance().to_int() == 0u256.to_int()); // goliath#44: return0.balance == 0
-    ensures(result.balance().to_int().lte(result.cap().to_int())); // goliath#47: return0.balance <= return0.cap
+    ensures(result.owner() == ctx.sender()); // goliath#39: return0.owner == orig(sender)
+    ensures(result.cap().to_int() == cap.to_int()); // goliath#40: return0.cap == orig(cap)
+    ensures(result.balance().to_int() == 0u256.to_int()); // goliath#41: return0.balance == 0
+    ensures(result.balance().to_int().lte(result.cap().to_int())); // goliath#44: return0.balance <= return0.cap
     result
 }
 
 #[mode(spec), ext(spec(prove, target = toy_vault::vault::withdraw))]
 fun withdraw_spec(v: &mut Vault, amount: u64, ctx: &TxContext): u64 {
-    asserts(v.owner() == ctx.sender()); // goliath#73: v.owner == sender
-    asserts(v.balance().to_int().gte(amount.to_int())); // goliath#78: v.balance >= amount
+    asserts(v.owner() == ctx.sender()); // goliath#75: v.owner == sender
+    asserts(v.balance().to_int().gte(amount.to_int())); // goliath#80: v.balance >= amount
     let old_v = clone!(v);
     let result = vault::withdraw(v, amount, ctx);
-    ensures(v.owner() == old_v.owner()); // goliath#56: v.owner == orig(v.owner)
-    ensures(v.owner() == ctx.sender()); // goliath#57: v.owner == orig(sender)
-    ensures(v.cap().to_int() == old_v.cap().to_int()); // goliath#58: v.cap == orig(v.cap)
-    ensures(result.to_int() == amount.to_int()); // goliath#59: return0 == orig(amount)
-    ensures(v.balance().to_int().lte(old_v.balance().to_int())); // goliath#65: v.balance <= orig(v.balance)
-    ensures(result.to_int().lte(old_v.balance().to_int())); // goliath#71: return0 <= orig(v.balance)
-    ensures(v.balance().to_int().add(result.to_int()).sub(old_v.balance().to_int()) == 0u256.to_int()); // goliath#72: v.balance + return0 - orig(v.balance) == 0
+    ensures(v.owner() == old_v.owner()); // goliath#54: v.owner == orig(v.owner)
+    ensures(v.owner() == ctx.sender()); // goliath#55: v.owner == orig(sender)
+    ensures(v.cap().to_int() == old_v.cap().to_int()); // goliath#56: v.cap == orig(v.cap)
+    ensures(result.to_int() == amount.to_int()); // goliath#57: return0 == orig(amount)
+    ensures(v.balance().to_int().lte(old_v.balance().to_int())); // goliath#63: v.balance <= orig(v.balance)
+    ensures(result.to_int().lte(old_v.balance().to_int())); // goliath#69: return0 <= orig(v.balance)
+    ensures(v.balance().to_int().add(result.to_int()).sub(old_v.balance().to_int()) == 0u256.to_int()); // goliath#70: v.balance + return0 - orig(v.balance) == 0
+    ensures(v.balance().to_int().add(result.to_int().mul(2u256.to_int())).sub(amount.to_int()).sub(old_v.balance().to_int()) == 0u256.to_int()); // goliath#72: v.balance + 2 * return0 - orig(sum(amount,v.balance)) == 0
+    ensures(v.balance().to_int().sub(old_v.balance().to_int().mul(2u256.to_int())).add(amount.to_int()).add(old_v.balance().to_int()) == 0u256.to_int()); // goliath#73: v.balance - 2 * orig(v.balance) + orig(sum(amount,v.balance)) == 0
+    ensures(v.cap().to_int().add(result.to_int()).sub(amount.to_int()).sub(old_v.cap().to_int()) == 0u256.to_int()); // goliath#74: v.cap + return0 - orig(sum(amount,v.cap)) == 0
     result
 }
 

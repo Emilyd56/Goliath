@@ -81,7 +81,8 @@ fn prove(dir: &Path) -> Result<(), String> {
     let n_ensures = set.candidates.iter().filter(|c| c.kind == Kind::Ensures).count();
     eprintln!("goliath: {n_ensures} candidate postconditions, {} candidate abort conditions ({} left out: see the report)", set.candidates.len() - n_ensures, set.skipped.len());
     let specs_dir = dir.join("goliath_specs");
-    let outcome = houdini::run(&pkg, &set, &specs_dir, "..", &mut houdini::sui_prover, &mut |m| eprintln!("goliath: {m}"))?;
+    shadow_package(dir, &specs_dir.join("package"))?;
+    let outcome = houdini::run(&pkg, &set, &specs_dir, "package", &mut houdini::sui_prover, &mut |m| eprintln!("goliath: {m}"))?;
     let verdicts = &outcome.verdicts;
     let proven_of = |k: Kind| verdicts.iter().filter(|(c, v)| c.kind == k && *v == Verdict::Proven).collect::<Vec<_>>();
     let (post, pre) = (proven_of(Kind::Ensures), proven_of(Kind::Asserts));
@@ -133,6 +134,37 @@ fn prove(dir: &Path) -> Result<(), String> {
         let _ = writeln!(r, "- `{f}`: `{text}` ({why})");
     }
     std::fs::write(specs_dir.join("REPORT.md"), r).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The package as the prover should see it: `Move.toml` and `sources/` only. The prover compiles dependencies in test
+/// mode, which would pull in `tests/` (the fuzz harness, a fixture, the package's own tests), and its pinned Sui
+/// framework can differ from the CLI's in test-only helpers, so those may not compile there. Specs never need them.
+/// Relative `local = "..."` dependency paths are made absolute so they still resolve from the copy.
+fn shadow_package(dir: &Path, to: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to.join("sources")).map_err(|e| e.to_string())?;
+    let base = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let toml = std::fs::read_to_string(dir.join("Move.toml")).map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    for line in toml.lines() {
+        let rewritten = match line.split_once("local = \"") {
+            Some((head, rest)) => match rest.split_once('"') {
+                Some((path, tail)) if !path.starts_with('/') => format!("{head}local = \"{}\"{tail}", base.join(path).display()),
+                _ => line.to_string(),
+            },
+            None => line.to_string(),
+        };
+        out.push_str(&rewritten);
+        out.push('\n');
+    }
+    std::fs::write(to.join("Move.toml"), out).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(dir.join("sources")).map_err(|e| e.to_string())?.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("move") {
+            std::fs::copy(&p, to.join("sources").join(entry.file_name())).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 

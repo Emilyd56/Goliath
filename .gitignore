@@ -24,3 +24,4 @@ traces/
 **/goliath_specs/output/
 sui-prover.log.*
 *.inv.gz
+**/goliath_specs/package/

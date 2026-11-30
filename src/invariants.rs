@@ -178,9 +178,62 @@ fn parse_linear(s: &str) -> Option<Linear> {
             Some((c, t)) => (c.trim().parse::<i128>().ok()?, t.trim()),
             None => (1, piece),
         };
+        // `sum(a,b)` (a recorded pairwise sum) and `orig(sum(a,b))` stand for two terms.
+        let (inner, orig) = match term.strip_prefix("orig(").and_then(|r| r.strip_suffix(')')) {
+            Some(i) if i.starts_with("sum(") => (i, true),
+            _ => (term, false),
+        };
+        if let Some(args) = inner.strip_prefix("sum(").and_then(|r| r.strip_suffix(')')) {
+            let (a, b) = args.split_once(',')?;
+            for name in [a, b] {
+                let mut t = parse_term(name.trim())?;
+                t.orig |= orig;
+                out.terms.push((sign * coef, t));
+            }
+            continue;
+        }
         out.terms.push((sign * coef, parse_term(term)?));
     }
     Some(out)
+}
+
+impl Invariant {
+    /// True for every unsigned value of its variables, so it says nothing about the code: `v.balance >= 0`,
+    /// `amount <= sum(amount,v.balance)`, `x == x`. Decided on `lhs - rhs` with like terms combined.
+    pub fn trivially_true(&self) -> bool {
+        if self.lhs.string.is_some() || self.rhs.string.is_some() {
+            return false;
+        }
+        let mut diff: BTreeMap<Term, i128> = BTreeMap::new();
+        for (c, t) in &self.lhs.terms {
+            *diff.entry(t.clone()).or_default() += c;
+        }
+        for (c, t) in &self.rhs.terms {
+            *diff.entry(t.clone()).or_default() -= c;
+        }
+        let coefs: Vec<i128> = diff.values().copied().filter(|c| *c != 0).collect();
+        let k = self.lhs.constant - self.rhs.constant;
+        let (all_le0, all_ge0) = (coefs.iter().all(|c| *c <= 0), coefs.iter().all(|c| *c >= 0));
+        match self.cmp {
+            Cmp::Eq => coefs.is_empty() && k == 0,
+            Cmp::Ne => coefs.is_empty() && k != 0,
+            Cmp::Le => all_le0 && k <= 0,
+            Cmp::Lt => all_le0 && k < 0,
+            Cmp::Ge => all_ge0 && k >= 0,
+            Cmp::Gt => all_ge0 && k > 0,
+        }
+    }
+
+    /// `a < b` → `a <= b`, `a > b` → `a >= b`: the version that survives when the fuzzer never hit the boundary.
+    pub fn weakened(&self) -> Option<Invariant> {
+        let cmp = match self.cmp {
+            Cmp::Lt => Cmp::Le,
+            Cmp::Gt => Cmp::Ge,
+            _ => return None,
+        };
+        let text = self.text.replacen(" < ", " <= ", 1).replacen(" > ", " >= ", 1);
+        Some(Invariant { cmp, text, ..self.clone() })
+    }
 }
 
 fn parse_term(s: &str) -> Option<Term> {
@@ -237,6 +290,31 @@ Exiting Daikon.
         assert_eq!(i.lhs.constant, 3);
         assert_eq!(i.cmp, Cmp::Le);
         assert!(i.rhs.terms[0].1.orig);
+    }
+
+    #[test]
+    fn expands_recorded_sums() {
+        let Parsed::Ok(i) = parse_invariant("v.cap >= sum(amount,v.balance)") else { panic!() };
+        assert_eq!(i.rhs.terms, vec![(1, Term { name: "amount".into(), orig: false }), (1, Term { name: "v.balance".into(), orig: false })]);
+        let Parsed::Ok(j) = parse_invariant("v.balance == orig(sum(amount,v.balance))") else { panic!() };
+        assert!(j.rhs.terms.iter().all(|(_, t)| t.orig));
+    }
+
+    #[test]
+    fn spots_invariants_that_hold_for_any_unsigned_values() {
+        let t = |s: &str| matches!(parse_invariant(s), Parsed::Ok(i) if i.trivially_true());
+        assert!(t("v.balance >= 0"));
+        assert!(t("amount <= sum(amount,v.balance)"));
+        assert!(t("v.cap < sum(v.balance,v.cap) + 1"));
+        assert!(!t("v.cap >= sum(amount,v.balance)"));
+        assert!(!t("v.balance <= v.cap"));
+    }
+
+    #[test]
+    fn weakens_strict_inequalities() {
+        let Parsed::Ok(i) = parse_invariant("v.balance > amount") else { panic!() };
+        let w = i.weakened().unwrap();
+        assert_eq!((w.cmp, w.text.as_str()), (Cmp::Ge, "v.balance >= amount"));
     }
 
     #[test]

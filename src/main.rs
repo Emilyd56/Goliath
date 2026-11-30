@@ -116,6 +116,12 @@ fn prove(dir: &Path) -> Result<(), String> {
             let _ = writeln!(r, "- `{}::{}` goliath#{} ({what}): `{}` (round {round})", c.module, c.function, c.id, c.daikon);
         }
     }
+    let _ = writeln!(r, "\n## Implied by the others\n\nProven abort conditions left out of the spec: the function stays fully described without them.\n");
+    for (c, v) in verdicts {
+        if *v == Verdict::Redundant {
+            let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}`", c.module, c.function, c.id, c.daikon);
+        }
+    }
     let _ = writeln!(r, "\n## Didn't compile\n");
     for (c, v) in verdicts {
         if let Verdict::DidNotCompile(_, msg) = v {

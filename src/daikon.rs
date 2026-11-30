@@ -167,7 +167,7 @@ impl DtraceWriter {
         let _ = writeln!(self.out, "{name}\nthis_invocation_nonce\n{nonce}");
         for (var, value) in vars {
             let (text, modified) = self.render(value);
-            let _ = writeln!(self.out, "{}\n{text}\n{modified}", var.name);
+            let _ = writeln!(self.out, "{}\n{text}\n{modified}", escape_name(&var.name));
         }
         self.out.push('\n');
         Ok(())

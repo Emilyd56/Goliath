@@ -26,6 +26,8 @@ pub enum Verdict {
     DidNotCompile(usize, String),
     /// An abort condition of a function whose aborts couldn't be fully described, so it wasn't checked.
     Unchecked,
+    /// A proven abort condition implied by the function's others: the function stays fully described without it.
+    Redundant,
 }
 
 /// What phase 2 concluded about a function's aborts.
@@ -216,6 +218,39 @@ pub fn run(
             }
         }
     }
+
+    // Phase 3: drop abort conditions implied by the others, one at a time, so each function ends with a short exact
+    // description. Removing an `asserts` can't make another one wrong; it can only leave an abort uncovered, so a
+    // removal stands exactly when the prover still passes. Sum-based and longer conditions are tried first.
+    let described: BTreeSet<(String, String)> = aborts.iter().filter(|(_, a)| **a == Aborts::Described).map(|(f, _)| f.clone()).collect();
+    let mut order: Vec<&Candidate> = set
+        .candidates
+        .iter()
+        .filter(|c| c.kind == Kind::Asserts && verdicts.get(&c.id) == Some(&Verdict::Proven) && described.contains(&(c.module.clone(), c.function.clone())))
+        .collect();
+    order.sort_by_key(|c| (!c.daikon.contains("sum("), std::cmp::Reverse(c.daikon.len())));
+    for c in order {
+        let fn_key = (c.module.clone(), c.function.clone());
+        let others = set.candidates.iter().filter(|o| o.kind == Kind::Asserts && o.id != c.id && o.module == c.module && o.function == c.function && verdicts.get(&o.id) == Some(&Verdict::Proven)).count();
+        if others == 0 {
+            continue; // the last condition of a function that does abort can't be redundant
+        }
+        round += 1;
+        let keep = |k: &Candidate| k.id != c.id && verdicts.get(&k.id) == Some(&Verdict::Proven);
+        let is_checked = |m: &str, f: &str| described.contains(&(m.to_string(), f.to_string()));
+        let files = package_files(pkg, package_path, set, &keep, &is_checked);
+        write_files(specs_dir, &files)?;
+        let (ok, output) = prove(specs_dir)?;
+        let still = ok && blamed(&output, &files).is_empty() && !uncovered_aborts(&output).iter().any(|(f, _)| *f == fn_key);
+        log(&format!("round {round} (minimizing): goliath#{} {}", c.id, if still { "is implied by the others" } else { "is needed" }));
+        if still {
+            verdicts.insert(c.id, Verdict::Redundant);
+        }
+    }
+    // Leave the spec package as the final, minimal set.
+    let keep = |k: &Candidate| verdicts.get(&k.id) == Some(&Verdict::Proven);
+    let is_checked = |m: &str, f: &str| described.contains(&(m.to_string(), f.to_string()));
+    write_files(specs_dir, &package_files(pkg, package_path, set, &keep, &is_checked))?;
 
     let verdicts = set
         .candidates

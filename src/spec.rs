@@ -85,16 +85,28 @@ pub fn candidates(pkg: &Package, report: &Report, types: &Types) -> SpecSet {
         let tys = types.get(&(module_path.clone(), function.clone())).cloned().unwrap_or_default();
         for (point, kind) in [(Point::Exit, Kind::Ensures), (Point::Enter, Kind::Asserts)] {
             for p in inv.points.get(&point).into_iter().flatten() {
-                match p {
-                    Parsed::Skipped { .. } => {}
-                    Parsed::Ok(i) => match render(i, f, pkg, &tys) {
+                let Parsed::Ok(original) = p else { continue };
+                // Recorded sums are for abort conditions (cap checks); Daikon finds three-variable equations after a
+                // call without them, so postconditions over sums only restate others.
+                if kind == Kind::Ensures && original.text.contains("sum(") {
+                    continue;
+                }
+                if original.trivially_true() {
+                    set.skipped.push((format!("{module}::{function}"), original.text.clone(), "true for any unsigned values".into()));
+                    continue;
+                }
+                // A strict inequality also gets its non-strict twin: the fuzzer may simply never have hit the boundary
+                // (withdrawing the whole balance), and the prover keeps whichever is true.
+                // (The twin is skipped when it says nothing: `a < a + b` means b > 0, but `a <= a + b` is always true.)
+                for i in std::iter::once(original.clone()).chain(original.weakened().filter(|w| !w.trivially_true())) {
+                    match render(&i, f, pkg, &tys) {
                         Ok(expr) if is_tautology(&expr) => set.skipped.push((format!("{module}::{function}"), i.text.clone(), "always true (an immutable reference doesn't change)".into())),
                         Ok(expr) => {
                             let id = set.candidates.len() + 1;
                             set.candidates.push(Candidate { id, kind, module: module.clone(), function: function.clone(), daikon: i.text.clone(), expr });
                         }
                         Err(why) => set.skipped.push((format!("{module}::{function}"), i.text.clone(), why)),
-                    },
+                    }
                 }
             }
         }

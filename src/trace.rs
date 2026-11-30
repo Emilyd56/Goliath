@@ -175,7 +175,7 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
                     }));
                 }
             }
-            match w.record_return(&format!("{}::{}", sig.package, call.module), &call.function, &call.pre, &post, &returns) {
+            match w.record_return(&format!("{}::{}", sig.package, call.module), &call.function, &with_sums(&call.pre), &with_sums(&post), &returns) {
                 Ok(()) => stats.returned += 1,
                 Err(e) => stats.skipped.push(e),
             }
@@ -184,7 +184,7 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
             let code = if err.as_str() == Some("ABORTED") { last_pop } else { None };
             for (i, call) in open.drain(..).rev().enumerate() {
                 let c = if i == 0 { code } else { None };
-                match w.record_abort(&format!("{}::{}", sig.package, call.module), &call.function, &call.pre, c) {
+                match w.record_abort(&format!("{}::{}", sig.package, call.module), &call.function, &with_sums(&call.pre), c) {
                     Ok(()) => stats.aborted += 1,
                     Err(e) => stats.skipped.push(e),
                 }
@@ -192,6 +192,32 @@ pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut 
         }
     }
     Ok(())
+}
+
+/// At most this many numeric values get pairwise sums (n·(n-1)/2 extra variables).
+const MAX_SUMMED: usize = 8;
+
+/// The pre-state plus `sum(a,b)` for every pair of numeric values. Daikon infers two-variable inequalities and
+/// three-variable equations, but not three-variable inequalities like `v.balance + amount <= v.cap`, which is exactly
+/// the shape of a typical cap check. With the sums recorded as variables, that becomes a two-variable inequality.
+/// The `sum(a,b)` name keeps Daikon's printed arithmetic unambiguous; the parser expands it back to `a + b`.
+fn with_sums(pre: &[(Var, Value)]) -> Vec<(Var, Value)> {
+    // Sorted by name, so the same sums get the same names before and after a call (Daikon pairs them by name).
+    let mut ints: Vec<&(Var, Value)> = pre.iter().filter(|(v, _)| v.rep == Rep::Int).collect();
+    ints.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    ints.truncate(MAX_SUMMED);
+    let mut out = pre.to_vec();
+    for i in 0..ints.len() {
+        for j in i + 1..ints.len() {
+            let ((a, va), (b, vb)) = (ints[i], ints[j]);
+            let sum = match (va, vb) {
+                (Value::Int(x), Value::Int(y)) => Value::Int(x + y),
+                _ => Value::Missing,
+            };
+            out.push((Var { name: format!("sum({},{})", a.name, b.name), move_type: a.move_type.clone(), rep: Rep::Int, kind: Kind::Param }, sum));
+        }
+    }
+    out
 }
 
 /// The local a location points into: `{"Indexed": [{"Local": [0, 1]}, 2]}` → `{"Local": [0, 1]}`.
@@ -341,7 +367,9 @@ mod tests {
         let mut stats = Stats::default();
         convert(&trace, &sig(), &mut w, &mut stats).unwrap();
         assert_eq!((stats.returned, stats.aborted), (0, 1));
-        assert!(w.finish().contains("toy.vault.deposit():::ABORT\nthis_invocation_nonce\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\namount\n500\n1\nabort_code\n1\n1\n"));
+        let t = w.finish();
+        // The pairwise sum of the numeric values comes after them, named in sorted order (blanks escaped for Daikon).
+        assert!(t.contains("toy.vault.deposit():::ABORT\nthis_invocation_nonce\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\namount\n500\n1\nsum(amount,v.balance)\n510\n1\nabort_code\n1\n1\n"), "{t}");
     }
 
     #[test]

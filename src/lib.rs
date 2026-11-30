@@ -1,0 +1,3 @@
+//! Goliath: infers formal specs for Move contracts from fuzzing traces.
+
+pub mod daikon;

@@ -1,0 +1,125 @@
+Daikon version 5.9.0, released September 1, 2026; http://plse.cs.washington.edu/daikon.
+Reading declaration files Processing trace data; reading 1 dtrace file:
+Warning: Daikon is using a dataflow hierarchy analysis on a data trace that does not appear to be over a program execution.  Consider running Daikon with the --nohierarchy flag.
+
+===========================================================================
+toy_vault.vault.balance():::ENTER
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+v.balance <= v.cap
+===========================================================================
+toy_vault.vault.balance():::EXIT
+v.owner == orig(v.owner)
+v.balance == return0
+v.balance == orig(v.balance)
+v.cap == orig(v.cap)
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+v.balance <= v.cap
+===========================================================================
+toy_vault.vault.cap():::ENTER
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+v.balance < v.cap
+===========================================================================
+toy_vault.vault.cap():::EXIT
+v.owner == orig(v.owner)
+v.balance == orig(v.balance)
+v.cap == return0
+v.cap == orig(v.cap)
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+v.balance < v.cap
+===========================================================================
+toy_vault.vault.deposit():::ABORT
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+abort_code == 1
+v.balance <= v.cap
+v.balance != amount
+v.cap >= abort_code
+amount > abort_code
+===========================================================================
+toy_vault.vault.deposit():::ENTER
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+amount >= 1
+v.balance < v.cap
+v.cap >= amount
+===========================================================================
+toy_vault.vault.deposit():::EXIT
+v.owner == orig(v.owner)
+v.cap == orig(v.cap)
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 1
+v.balance <= v.cap
+v.balance > orig(v.balance)
+v.balance >= orig(amount)
+v.cap > orig(v.balance)
+v.cap >= orig(amount)
+v.balance - orig(v.balance) - orig(amount) == 0
+===========================================================================
+toy_vault.vault.new():::ENTER
+cap >= 1
+sender one of { "0xa11ce", "0xb0b", "0xca401" }
+===========================================================================
+toy_vault.vault.new():::EXIT
+return0.owner == orig(sender)
+return0.cap == orig(cap)
+return0.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+return0.balance == 0
+return0.cap >= 1
+return0.balance < return0.cap
+===========================================================================
+toy_vault.vault.owner():::ENTER
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+v.balance < v.cap
+===========================================================================
+toy_vault.vault.owner():::EXIT
+v.owner == return0
+v.owner == orig(v.owner)
+v.balance == orig(v.balance)
+v.cap == orig(v.cap)
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+v.balance < v.cap
+===========================================================================
+toy_vault.vault.withdraw():::ABORT
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+v.cap >= 1
+amount >= 1
+sender one of { "0xa11ce", "0xb0b", "0xca401" }
+abort_code one of { 2, 3 }
+v.balance <= v.cap
+v.balance != amount
+===========================================================================
+toy_vault.vault.withdraw():::ENTER
+v.owner == sender
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance < v.cap
+v.balance >= amount
+v.cap > amount
+===========================================================================
+toy_vault.vault.withdraw():::EXIT
+v.owner == orig(v.owner)
+v.owner == orig(sender)
+v.cap == orig(v.cap)
+return0 == orig(amount)
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance < v.cap
+v.balance != return0
+v.balance < orig(v.balance)
+v.cap > return0
+v.cap > orig(v.balance)
+return0 <= orig(v.balance)
+v.balance + return0 - orig(v.balance) == 0
+Exiting Daikon.

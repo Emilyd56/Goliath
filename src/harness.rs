@@ -220,11 +220,13 @@ fun next(state: &mut u64): u64 {
     x
 }
 
-/// Mostly small values (where edge cases live), sometimes the full range.
+/// Mostly small values (where edge cases live), sometimes huge ones. Huge stays below 2^52: Daikon reads integers as
+/// signed 64-bit and fits linear equations in floating point, so larger values either can't be read or lose the
+/// precision that equations like `balance == old + amount` need (seen on the toy vault: the equation vanished).
 fun int(state: &mut u64): u64 {
     let r = next(state);
     let k = r % 8;
-    if (k == 0) r else if (k <= 2) r % 16 else r % 1000
+    if (k == 0) r >> 12 else if (k <= 2) r % 16 else r % 1000
 }
 
 fun addr(state: &mut u64): address {

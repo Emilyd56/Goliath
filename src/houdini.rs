@@ -28,6 +28,8 @@ pub enum Verdict {
     Unchecked,
     /// A proven abort condition implied by the function's others: the function stays fully described without it.
     Redundant,
+    /// The prover ran out of time on it even when checked alone: unknown, not refuted.
+    TimedOut,
 }
 
 /// What phase 2 concluded about a function's aborts.
@@ -103,6 +105,35 @@ pub fn uncovered_aborts(output: &str) -> Vec<((String, String), String)> {
                 }
             }
             pending = None;
+        }
+    }
+    out
+}
+
+/// Spec functions the prover gave up on ("verification out of resources/timeout"), as (module, function): the error
+/// points at the spec's `fun <function>_spec` line in `sources/<module>_specs.move`.
+pub fn timed_out(output: &str, files: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pending = false;
+    for line in output.lines() {
+        let line = strip_ansi(line);
+        if line.starts_with("error") {
+            pending = line.contains("out of resources") || line.contains("timeout");
+            continue;
+        }
+        if !pending {
+            continue;
+        }
+        let Some((path, lineno)) = location(&line) else { continue };
+        pending = false;
+        let Some((p, src)) = files.iter().find(|(p, _)| path.ends_with(p.as_str())) else { continue };
+        let module = p.trim_start_matches("sources/").trim_end_matches("_specs.move").to_string();
+        let lines: Vec<&str> = src.lines().collect();
+        let func = (0..lineno.min(lines.len())).rev().find_map(|i| lines[i].trim_start().strip_prefix("fun ").and_then(|r| r.split("_spec").next()).map(str::to_string));
+        if let Some(f) = func {
+            if !out.contains(&(module.clone(), f.clone())) {
+                out.push((module, f));
+            }
         }
     }
     out
@@ -203,11 +234,18 @@ pub fn run(
     // Ghost declarations the prover asked for, by spec function; a round that adds any is rerun before judging.
     let mut ghosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    // Phase 1: postconditions.
+    // Phase 1: postconditions. A spec the prover runs out of time on has half its candidates set aside for a later
+    // pass: each `ensures` stands on its own, so checking them in smaller batches proves the same thing.
+    let mut deferred: BTreeSet<usize> = BTreeSet::new();
     loop {
-        let alive: BTreeSet<usize> = set.candidates.iter().filter(|c| c.kind == Kind::Ensures && !verdicts.contains_key(&c.id)).map(|c| c.id).collect();
+        let alive: BTreeSet<usize> = set.candidates.iter().filter(|c| c.kind == Kind::Ensures && !verdicts.contains_key(&c.id) && !deferred.contains(&c.id)).map(|c| c.id).collect();
         if alive.is_empty() {
-            break;
+            if deferred.is_empty() {
+                break;
+            }
+            log(&format!("next batch: {} postconditions set aside after a timeout", deferred.len()));
+            deferred.clear();
+            continue;
         }
         round += 1;
         let files = package_files(pkg, package_path, set, &|c| alive.contains(&c.id), &|_, _| false, &|_, f| ghosts.get(f).cloned().unwrap_or_default());
@@ -217,18 +255,32 @@ pub fn run(
             continue;
         }
         let blamed = blamed(&output, &files);
-        log(&format!("round {round} (postconditions): {} candidates, {} blamed", alive.len(), blamed.iter().map(|b| b.0).collect::<BTreeSet<_>>().len()));
-        if ok && blamed.is_empty() {
+        let timeouts = timed_out(&output, &files);
+        log(&format!(
+            "round {round} (postconditions): {} candidates, {} blamed, {} specs timed out",
+            alive.len(),
+            blamed.iter().map(|b| b.0).collect::<BTreeSet<_>>().len(),
+            timeouts.len()
+        ));
+        if ok && blamed.is_empty() && timeouts.is_empty() {
             for id in alive {
                 verdicts.insert(id, Verdict::Proven);
             }
-            break;
+            continue; // a deferred batch may remain
         }
-        if blamed.is_empty() {
+        if blamed.is_empty() && timeouts.is_empty() {
             return Err(format!("round {round}: the prover failed without pointing at a candidate:\n{}", tail(&output, 40)));
         }
         for (id, refuted, message) in blamed {
             verdicts.entry(id).or_insert(if refuted { Verdict::Refuted(round) } else { Verdict::DidNotCompile(round, message) });
+        }
+        for f in timeouts {
+            let mine: Vec<usize> = set.candidates.iter().filter(|c| alive.contains(&c.id) && !verdicts.contains_key(&c.id) && (c.module.clone(), c.function.clone()) == f).map(|c| c.id).collect();
+            if mine.len() == 1 {
+                verdicts.insert(mine[0], Verdict::TimedOut);
+            } else {
+                deferred.extend(mine.iter().skip(mine.len() / 2));
+            }
         }
     }
 
@@ -256,7 +308,13 @@ pub fn run(
             continue;
         }
         let blamed = blamed(&output, &files);
-        let uncovered = uncovered_aborts(&output);
+        let mut uncovered = uncovered_aborts(&output);
+        // Abort conditions are checked as a complete set, so a timeout can't be split: that function keeps ignore_abort.
+        for f in timed_out(&output, &files) {
+            if !uncovered.iter().any(|(g, _)| *g == f) {
+                uncovered.push((f, "(the prover ran out of time checking its abort conditions)".to_string()));
+            }
+        }
         log(&format!("round {round} (abort conditions): {} candidates, {} blamed, {} functions with an uncovered abort", alive.len(), blamed.len(), uncovered.len()));
         if ok && blamed.is_empty() && uncovered.is_empty() {
             for id in alive {
@@ -338,7 +396,8 @@ pub fn run(
             }
         };
         let blamed_ids: BTreeSet<usize> = blamed(&output, &files).into_iter().map(|b| b.0).collect();
-        let uncovered: BTreeSet<Fn> = uncovered_aborts(&output).into_iter().map(|(f, _)| f).collect();
+        // A timeout proves nothing, so it counts as "needed".
+        let uncovered: BTreeSet<Fn> = uncovered_aborts(&output).into_iter().map(|(f, _)| f).chain(timed_out(&output, &files)).collect();
         // A failure that names no function can't be attributed: then nothing is removed this round.
         let unattributed = !ok && blamed_ids.is_empty() && uncovered.is_empty();
         let (mut implied, mut needed) = (0, 0);
@@ -396,8 +455,10 @@ pub fn sui_prover(dir: &Path) -> Result<(bool, String), String> {
     let home = std::env::var("HOME").unwrap_or_default();
     // One stream, in order: errors go to stderr and the per-spec ✅/❌ lines to stdout, and `uncovered_aborts` needs
     // each error next to the spec line that follows it.
+    // The per-check time limit: the prover's own default (45 s here) is tight for specs with dozens of conditions.
+    let timeout = std::env::var("GOLIATH_TIMEOUT").ok().and_then(|t| t.parse::<u32>().ok()).unwrap_or(120);
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", "sui-prover 2>&1"]);
+    cmd.args(["-c", &format!("sui-prover --timeout {timeout} 2>&1")]);
     cmd.current_dir(dir);
     for (var, default) in [("BOOGIE_EXE", format!("{home}/tools/boogie-asym")), ("Z3_EXE", format!("{home}/bin/z3")), ("DOTNET_ROOT", format!("{home}/.dotnet"))] {
         if std::env::var_os(var).is_none() {
@@ -447,6 +508,14 @@ mod tests {
         );
         let files = vec![("sources/pass_specs.move".to_string(), "#[mode(spec)]\nfun hire_spec<Q>(x: u64) {\n    let r = 1;\n}".to_string())];
         assert_eq!(missing_ghosts(&out, &files), vec![("hire".to_string(), "prover::ghost::declare_global_mut<specs::transfer_spec::SpecTransferAddress, address>();".to_string())]);
+    }
+
+    #[test]
+    fn finds_a_spec_that_timed_out() {
+        let out = "error: verification out of resources/timeout (global timeout set to 45s)\n    ┌─ ./sources/pass_specs.move:3:1\n    │\n";
+        let files = vec![("sources/pass_specs.move".to_string(), "module x;\n\nfun set_token_spec<Q, T>(pass: &mut Pass<Q>) {\n}".to_string())];
+        assert_eq!(timed_out(out, &files), vec![("pass".to_string(), "set_token".to_string())]);
+        assert!(timed_out(OUTPUT, &files).is_empty());
     }
 
     #[test]

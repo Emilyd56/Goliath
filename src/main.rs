@@ -129,6 +129,12 @@ fn prove(dir: &Path) -> Result<(), String> {
             let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}` ({msg})", c.module, c.function, c.id, c.daikon);
         }
     }
+    let _ = writeln!(r, "\n## Timed out\n\nThe prover ran out of time even checking these alone: unknown, not refuted.\n");
+    for (c, v) in verdicts {
+        if *v == Verdict::TimedOut {
+            let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}`", c.module, c.function, c.id, c.daikon);
+        }
+    }
     let _ = writeln!(r, "\n## Not translated\n");
     for (f, text, why) in &set.skipped {
         let _ = writeln!(r, "- `{f}`: `{text}` ({why})");

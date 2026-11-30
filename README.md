@@ -91,6 +91,10 @@ goliath trace <package-dir> [out.dtrace]            # convert existing traces/ f
 goliath prove <package-dir>                         # Daikon + spec generation + Houdini -> goliath_specs/
 ```
 
+On a large package, `--only <fn>[,<fn>...]` (a name or `module::name`) checks just those functions, and
+`--timeout <seconds>` changes the prover's limit per call (default 120). Fewer specs per call means each gets the
+prover's full attention: `goliath prove pkg --only spend,withdraw --timeout 300`.
+
 ## Setup (Linux or WSL)
 
 - Rust, and the `sui` CLI (tested with 1.64 and 1.83; set `SUI_BIN` to pick one).

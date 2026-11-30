@@ -3,4 +3,5 @@
 pub mod daikon;
 pub mod harness;
 pub mod invariants;
+pub mod spec;
 pub mod trace;

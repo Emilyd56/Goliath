@@ -238,15 +238,10 @@ fn flatten(name: &str, v: &Json) -> Vec<(Var, Value)> {
         Some(t @ ("U8" | "U16" | "U32" | "U64" | "U128" | "U256")) => param(Rep::Int, &t.to_lowercase(), int_value(&v["value"])),
         Some("Bool") => param(Rep::Bool, "bool", Value::Bool(v["value"].as_bool().unwrap_or_default())),
         Some("Address") => param(Rep::Str, "address", Value::Address(short_address(v["value"].as_str().unwrap_or_default()))),
-        Some("Vector") => {
-            let items = v["value"].as_array().cloned().unwrap_or_default();
-            // Byte vectors are names, hashes and ids: equality noise, not arithmetic.
-            let ints: Option<Vec<i128>> = items.iter().map(|x| matches!(x["type"].as_str(), Some("U16" | "U32" | "U64" | "U128")).then(|| x["value"].as_u64().map(|n| n as i128)).flatten()).collect();
-            match ints {
-                Some(xs) if !items.is_empty() => vec![(Var { name: format!("{name}[..]"), move_type: "vector".into(), rep: Rep::IntArray, kind: Kind::Param }, Value::IntVec(xs))],
-                _ => vec![],
-            }
-        }
+        // Vectors are left out: an empty one carries no element type in the trace, so whether it would be recorded
+        // changed from call to call (and Daikon needs the same variables every time), and vector invariants aren't
+        // translated into specs yet.
+        Some("Vector") => vec![],
         Some("Struct") => {
             let s = &v["value"];
             let ty = &s["type_"];

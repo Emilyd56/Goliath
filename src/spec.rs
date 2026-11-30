@@ -76,6 +76,7 @@ pub fn candidates(pkg: &Package, report: &Report, types: &Types) -> SpecSet {
             match p {
                 Parsed::Skipped { .. } => {}
                 Parsed::Ok(i) => match render(i, f, pkg, &tys) {
+                    Ok(expr) if is_tautology(&expr) => set.skipped.push((format!("{module}::{function}"), i.text.clone(), "always true (an immutable reference doesn't change)".into())),
                     Ok(expr) => {
                         let id = set.candidates.len() + 1;
                         set.candidates.push(Candidate { id, module: module.clone(), function: function.clone(), daikon: i.text.clone(), expr });
@@ -85,7 +86,28 @@ pub fn candidates(pkg: &Package, report: &Report, types: &Types) -> SpecSet {
             }
         }
     }
+    // A function other specs read through (`v.balance()`) gets no spec of its own: the prover would use that spec as
+    // the accessor's summary, the specs would depend on each other, and its invariants only restate the accessor.
+    let accessors: Vec<String> = pkg.functions.iter().map(|f| f.name.clone()).filter(|n| set.candidates.iter().any(|c| c.expr.contains(&format!(".{n}()")))).collect();
+    let (keep, drop): (Vec<Candidate>, Vec<Candidate>) = set.candidates.drain(..).partition(|c| !accessors.contains(&c.function));
+    for c in drop {
+        set.skipped.push((format!("{}::{}", c.module, c.function), c.daikon, "an accessor other specs read through".into()));
+    }
+    set.candidates = keep;
     set
+}
+
+/// `X == X`, `X.lte(X)`, `X.gte(X)`.
+fn is_tautology(expr: &str) -> bool {
+    if let Some((a, b)) = expr.split_once(" == ") {
+        return a == b;
+    }
+    for m in [".lte(", ".gte("] {
+        if let Some((a, b)) = expr.split_once(m) {
+            return b.strip_suffix(')') == Some(a);
+        }
+    }
+    false
 }
 
 /// The Move expression for one term, and whether it is an address.

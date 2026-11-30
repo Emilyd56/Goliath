@@ -1,0 +1,9 @@
+[package]
+name = "toy_vault_specs"
+edition = "2024"
+
+[dependencies]
+toy_vault = { local = ".." }
+
+[addresses]
+toy_vault_specs = "0x0"

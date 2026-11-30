@@ -19,3 +19,5 @@ Thumbs.db
 build/
 traces/
 *.dtrace
+*.invariants.txt
+goliath_specs/build/

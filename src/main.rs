@@ -7,21 +7,32 @@
 //!
 //!   goliath trace <package-dir> [out.dtrace]
 //!       Reads <package-dir>/traces/*.json.zst (from `sui move test --trace`) and writes Daikon input.
+//!
+//!   goliath prove <package-dir>
+//!       Runs Daikon on <package>.dtrace, turns its invariants into Sui Prover specs in <package-dir>/goliath_specs,
+//!       and keeps only what the prover proves (Houdini). Writes goliath_specs/REPORT.md.
+//!
+//!   goliath run <package-dir> [rounds] [iterations]
+//!       fuzz, then prove.
 
 use goliath::daikon::DtraceWriter;
-use goliath::harness;
+use goliath::houdini::{self, Verdict};
 use goliath::trace::{convert, read_trace, Signatures, Stats};
+use goliath::{harness, invariants, spec};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]";
+const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let num = |i: usize, default: u32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
     let result = match args.first().map(String::as_str) {
-        Some("fuzz") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 20), num(3, 50)),
+        Some("run") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25)).and_then(|()| prove(Path::new(&args[1]))),
+        Some("fuzz") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25)),
         Some("trace") if args.len() >= 2 => trace(Path::new(&args[1]), args.get(2).map(PathBuf::from)),
+        Some("prove") if args.len() >= 2 => prove(Path::new(&args[1])),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -40,6 +51,62 @@ fn package_name(dir: &Path) -> Result<String, String> {
         .map(str::trim)
         .find_map(|l| l.strip_prefix("name").map(|r| r.trim_start().trim_start_matches('=').trim().trim_matches('"').to_string()))
         .ok_or_else(|| "Move.toml has no package name".to_string())
+}
+
+fn prove(dir: &Path) -> Result<(), String> {
+    let package = package_name(dir)?;
+    let pkg = harness::read_package(dir, &package)?;
+    let dtrace_path = dir.join(format!("{package}.dtrace"));
+    let dtrace = std::fs::read_to_string(&dtrace_path).map_err(|e| format!("{}: {e} (run `goliath fuzz` first)", dtrace_path.display()))?;
+    let jar = std::env::var("DAIKON_JAR").unwrap_or_else(|_| format!("{}/tools/daikon-5.9.0/daikon.jar", std::env::var("HOME").unwrap_or_default()));
+    let out = Command::new("java")
+        .args(["-cp", &jar, "daikon.Daikon", "--no_show_progress", "--nohierarchy", "--no_text_output", "-o", "/dev/null"])
+        .arg(&dtrace_path)
+        .output();
+    // --no_text_output suppresses the listing we need; run again for text when the flags above aren't accepted.
+    let text = match out {
+        Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).contains(":::") => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => {
+            let o = Command::new("java").args(["-cp", &jar, "daikon.Daikon"]).arg(&dtrace_path).output().map_err(|e| format!("running Daikon: {e}"))?;
+            if !o.status.success() {
+                return Err(format!("Daikon failed:\n{}", String::from_utf8_lossy(&o.stderr)));
+            }
+            String::from_utf8_lossy(&o.stdout).to_string()
+        }
+    };
+    std::fs::write(dir.join(format!("{package}.invariants.txt")), &text).map_err(|e| e.to_string())?;
+    let report = invariants::parse_daikon_output(&text);
+    let set = spec::candidates(&pkg, &report, &spec::read_types(&dtrace));
+    eprintln!("goliath: {} candidate postconditions ({} left out: see the report)", set.candidates.len(), set.skipped.len());
+    let specs_dir = dir.join("goliath_specs");
+    let verdicts = houdini::run(&pkg, &set, &specs_dir, "..", &mut houdini::sui_prover, &mut |m| eprintln!("goliath: {m}"))?;
+    let proven = verdicts.iter().filter(|(_, v)| *v == Verdict::Proven).count();
+    eprintln!("goliath: {proven} of {} proven -> {}", verdicts.len(), specs_dir.display());
+
+    let mut r = String::new();
+    let _ = writeln!(r, "# Goliath report: {package}\n\nCandidates come from Daikon on fuzzing traces; only what the Sui Prover proved is in the specs.\n");
+    let _ = writeln!(r, "## Proven ({proven})\n");
+    for (c, _) in verdicts.iter().filter(|(_, v)| *v == Verdict::Proven) {
+        let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}`", c.module, c.function, c.id, c.daikon);
+    }
+    let _ = writeln!(r, "\n## Refuted by the prover\n\nTrue on every fuzzed run, false in general: the fuzzer never reached the counterexample.\n");
+    for (c, v) in &verdicts {
+        if let Verdict::Refuted(round) = v {
+            let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}` (round {round})", c.module, c.function, c.id, c.daikon);
+        }
+    }
+    let _ = writeln!(r, "\n## Didn't compile\n");
+    for (c, v) in &verdicts {
+        if let Verdict::DidNotCompile(_, msg) = v {
+            let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}` ({msg})", c.module, c.function, c.id, c.daikon);
+        }
+    }
+    let _ = writeln!(r, "\n## Not translated\n");
+    for (f, text, why) in &set.skipped {
+        let _ = writeln!(r, "- `{f}`: `{text}` ({why})");
+    }
+    std::fs::write(specs_dir.join("REPORT.md"), r).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn fuzz(dir: &Path, rounds: u32, iterations: u32) -> Result<(), String> {

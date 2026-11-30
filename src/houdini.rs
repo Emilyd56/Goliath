@@ -280,23 +280,53 @@ pub fn run(
         }
     }
 
-    // Phase 3: drop abort conditions implied by the others, one at a time, so each function ends with a short exact
-    // description. Removing an `asserts` can't make another one wrong; it can only leave an abort uncovered, so a
-    // removal stands exactly when the prover still passes. Sum-based and longer conditions are tried first.
-    let described: BTreeSet<(String, String)> = aborts.iter().filter(|(_, a)| **a == Aborts::Described).map(|(f, _)| f.clone()).collect();
-    let mut order: Vec<&Candidate> = set
-        .candidates
-        .iter()
-        .filter(|c| c.kind == Kind::Asserts && verdicts.get(&c.id) == Some(&Verdict::Proven) && described.contains(&(c.module.clone(), c.function.clone())))
-        .collect();
-    order.sort_by_key(|c| (!c.daikon.contains("sum("), std::cmp::Reverse(c.daikon.len())));
-    for c in order {
-        let fn_key = (c.module.clone(), c.function.clone());
-        let others = set.candidates.iter().filter(|o| o.kind == Kind::Asserts && o.id != c.id && o.module == c.module && o.function == c.function && verdicts.get(&o.id) == Some(&Verdict::Proven)).count();
-        if others == 0 {
-            continue; // the last condition of a function that does abort can't be redundant
+    // Phase 3: drop abort conditions implied by the others, so each function ends with a short exact description.
+    // Removing an `asserts` can't make another one wrong; it can only leave that function's aborts uncovered, so a
+    // removal stands exactly when the function still checks out. Functions are independent, so every round tries one
+    // removal in each function at once: the rounds needed are set by the function with the most conditions, not by
+    // the package. A first round tries dropping each function's sum-based conditions together.
+    type Fn = (String, String);
+    let described: BTreeSet<Fn> = aborts.iter().filter(|(_, a)| **a == Aborts::Described).map(|(f, _)| f.clone()).collect();
+    let is_proven = |verdicts: &BTreeMap<usize, Verdict>, id: usize| verdicts.get(&id) == Some(&Verdict::Proven);
+    let mut queues: BTreeMap<Fn, Vec<&Candidate>> = BTreeMap::new();
+    for c in set.candidates.iter().filter(|c| c.kind == Kind::Asserts && is_proven(&verdicts, c.id)) {
+        let f = (c.module.clone(), c.function.clone());
+        if described.contains(&f) {
+            queues.entry(f).or_default().push(c);
         }
-        let keep = |k: &Candidate| k.id != c.id && verdicts.get(&k.id) == Some(&Verdict::Proven);
+    }
+    for q in queues.values_mut() {
+        q.sort_by_key(|c| (!c.daikon.contains("sum("), std::cmp::Reverse(c.daikon.len())));
+    }
+    let mut bulk = true;
+    loop {
+        // This round's removals: per function, its sum-based conditions (first round) or its next one, never all of them.
+        let mut removals: BTreeMap<Fn, Vec<usize>> = BTreeMap::new();
+        for (f, q) in queues.iter_mut() {
+            let remaining = set.candidates.iter().filter(|c| c.kind == Kind::Asserts && (c.module.clone(), c.function.clone()) == *f && is_proven(&verdicts, c.id)).count();
+            let pick: Vec<usize> = if bulk {
+                q.iter().filter(|c| c.daikon.contains("sum(")).map(|c| c.id).collect()
+            } else {
+                q.first().map(|c| vec![c.id]).unwrap_or_default()
+            };
+            if !bulk {
+                if !q.is_empty() {
+                    q.remove(0);
+                }
+            }
+            if !pick.is_empty() && pick.len() < remaining {
+                removals.insert(f.clone(), pick);
+            }
+        }
+        let was_bulk = std::mem::replace(&mut bulk, false);
+        if removals.is_empty() {
+            if was_bulk {
+                continue;
+            }
+            break;
+        }
+        let removed: BTreeSet<usize> = removals.values().flatten().copied().collect();
+        let keep = |k: &Candidate| !removed.contains(&k.id) && is_proven(&verdicts, k.id);
         let is_checked = |m: &str, f: &str| described.contains(&(m.to_string(), f.to_string()));
         let (ok, output, files) = loop {
             round += 1;
@@ -307,11 +337,26 @@ pub fn run(
                 break (ok, output, files);
             }
         };
-        let still = ok && blamed(&output, &files).is_empty() && !uncovered_aborts(&output).iter().any(|(f, _)| *f == fn_key);
-        log(&format!("round {round} (minimizing): goliath#{} {}", c.id, if still { "is implied by the others" } else { "is needed" }));
-        if still {
-            verdicts.insert(c.id, Verdict::Redundant);
+        let blamed_ids: BTreeSet<usize> = blamed(&output, &files).into_iter().map(|b| b.0).collect();
+        let uncovered: BTreeSet<Fn> = uncovered_aborts(&output).into_iter().map(|(f, _)| f).collect();
+        // A failure that names no function can't be attributed: then nothing is removed this round.
+        let unattributed = !ok && blamed_ids.is_empty() && uncovered.is_empty();
+        let (mut implied, mut needed) = (0, 0);
+        for (f, ids) in &removals {
+            let fn_blamed = set.candidates.iter().any(|c| blamed_ids.contains(&c.id) && (c.module.clone(), c.function.clone()) == *f);
+            if !unattributed && !fn_blamed && !uncovered.contains(f) {
+                for id in ids {
+                    verdicts.insert(*id, Verdict::Redundant);
+                    implied += 1;
+                }
+                if let Some(q) = queues.get_mut(f) {
+                    q.retain(|c| !ids.contains(&c.id));
+                }
+            } else {
+                needed += ids.len();
+            }
         }
+        log(&format!("round {round} (minimizing{}): {implied} implied by the others, {needed} needed", if was_bulk { ", sums together" } else { "" }));
     }
     // Leave the spec package as the final, minimal set.
     let keep = |k: &Candidate| verdicts.get(&k.id) == Some(&Verdict::Proven);

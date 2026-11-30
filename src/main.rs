@@ -14,6 +14,11 @@
 //!
 //!   goliath run <package-dir> [rounds] [iterations]
 //!       fuzz, then prove.
+//!
+//!   Options for prove and run:
+//!     --only <fn>[,<fn>...]   check only these functions (`name` or `module::name`): fewer specs per prover call,
+//!                             so each gets the prover's full attention and a run takes a fraction of the time
+//!     --timeout <seconds>     prover time limit per call (default 120, or GOLIATH_TIMEOUT)
 
 use goliath::daikon::DtraceWriter;
 use goliath::houdini::{self, Aborts, Verdict};
@@ -24,16 +29,22 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>";
+const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>\n\noptions for run and prove: --only <fn>[,<fn>...]  --timeout <seconds>";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (args, only) = match parse_options(std::env::args().skip(1).collect()) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("goliath: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let num = |i: usize, default: u32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
     let result = match args.first().map(String::as_str) {
-        Some("run") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25)).and_then(|()| prove(Path::new(&args[1]))),
+        Some("run") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25)).and_then(|()| prove(Path::new(&args[1]), &only)),
         Some("fuzz") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25)),
         Some("trace") if args.len() >= 2 => trace(Path::new(&args[1]), args.get(2).map(PathBuf::from)),
-        Some("prove") if args.len() >= 2 => prove(Path::new(&args[1])),
+        Some("prove") if args.len() >= 2 => prove(Path::new(&args[1]), &only),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -45,6 +56,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// Splits `--only` and `--timeout` off the arguments. `--timeout` reaches the prover through GOLIATH_TIMEOUT.
+fn parse_options(raw: Vec<String>) -> Result<(Vec<String>, Vec<String>), String> {
+    let (mut args, mut only) = (Vec::new(), Vec::new());
+    let mut it = raw.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--only" => {
+                let list = it.next().ok_or("--only needs a comma-separated list of functions")?;
+                only.extend(list.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from));
+            }
+            "--timeout" => {
+                let t = it.next().filter(|t| t.parse::<u32>().map_or(false, |n| n > 0)).ok_or("--timeout needs a number of seconds")?;
+                std::env::set_var("GOLIATH_TIMEOUT", t);
+            }
+            _ => args.push(a),
+        }
+    }
+    Ok((args, only))
+}
+
+/// Whether `module::function` is one of the `--only` names (`name` or `module::name`); everything is, with no `--only`.
+fn focused(only: &[String], module: &str, function: &str) -> bool {
+    only.is_empty() || only.iter().any(|o| o == function || *o == format!("{module}::{function}"))
+}
+
 /// The package name from Move.toml's `[package] name = "..."`.
 fn package_name(dir: &Path) -> Result<String, String> {
     let toml = std::fs::read_to_string(dir.join("Move.toml")).map_err(|e| format!("{}/Move.toml: {e}", dir.display()))?;
@@ -54,7 +90,7 @@ fn package_name(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| "Move.toml has no package name".to_string())
 }
 
-fn prove(dir: &Path) -> Result<(), String> {
+fn prove(dir: &Path, only: &[String]) -> Result<(), String> {
     let package = package_name(dir)?;
     let pkg = harness::read_package(dir, &package)?;
     let dtrace_path = dir.join(format!("{package}.dtrace"));
@@ -77,7 +113,16 @@ fn prove(dir: &Path) -> Result<(), String> {
     };
     std::fs::write(dir.join(format!("{package}.invariants.txt")), &text).map_err(|e| e.to_string())?;
     let report = invariants::parse_daikon_output(&text);
-    let set = spec::candidates(&pkg, &report, &spec::read_types(&dtrace));
+    let mut set = spec::candidates(&pkg, &report, &spec::read_types(&dtrace));
+    if !only.is_empty() {
+        let unknown: Vec<&String> = only.iter().filter(|o| !pkg.functions.iter().any(|f| focused(std::slice::from_ref(*o), &f.module, &f.name))).collect();
+        if !unknown.is_empty() {
+            return Err(format!("--only: no public function named {}", unknown.iter().map(|u| format!("`{u}`")).collect::<Vec<_>>().join(", ")));
+        }
+        set.candidates.retain(|c| focused(only, &c.module, &c.function));
+        set.skipped.retain(|(f, _, _)| f.split_once("::").map_or(true, |(m, n)| focused(only, m, n)));
+        eprintln!("goliath: checking only {}", only.join(", "));
+    }
     let n_ensures = set.candidates.iter().filter(|c| c.kind == Kind::Ensures).count();
     eprintln!("goliath: {n_ensures} candidate postconditions, {} candidate abort conditions ({} left out: see the report)", set.candidates.len() - n_ensures, set.skipped.len());
     let specs_dir = dir.join("goliath_specs");
@@ -90,6 +135,9 @@ fn prove(dir: &Path) -> Result<(), String> {
 
     let mut r = String::new();
     let _ = writeln!(r, "# Goliath report: {package}\n\nCandidates come from Daikon on fuzzing traces; only what the Sui Prover proved is in the specs.\n");
+    if !only.is_empty() {
+        let _ = writeln!(r, "Checked only: {}.\n", only.iter().map(|o| format!("`{o}`")).collect::<Vec<_>>().join(", "));
+    }
     let _ = writeln!(r, "## Proven postconditions ({})\n\nWhat holds whenever the function returns.\n", post.len());
     for (c, _) in &post {
         let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}`", c.module, c.function, c.id, c.daikon);

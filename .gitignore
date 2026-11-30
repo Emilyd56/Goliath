@@ -20,7 +20,7 @@ build/
 traces/
 *.dtrace
 *.invariants.txt
-goliath_specs/build/
-goliath_specs/output/
+**/goliath_specs/build/
+**/goliath_specs/output/
 sui-prover.log.*
 *.inv.gz

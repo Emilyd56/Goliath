@@ -1,0 +1,334 @@
+//! Turns Sui Move execution traces (`sui move test --trace`, files `traces/*.json.zst`) into Daikon samples.
+//!
+//! A trace is one JSON event per line. Goliath follows the call frames of the package's own modules:
+//! - `OpenFrame`: the call's arguments; a `&mut`/`&` argument carries a snapshot of the object it points to,
+//! - `Effect.Write` on a location rooted at a `&mut` argument: `root_value_after_write` is the object after the write,
+//! - `CloseFrame`: the call returned, with its return values,
+//! - `Effect.ExecutionError` while a frame is open: the call aborted (an `ABORT` instruction pops its code first).
+//!
+//! Values are flattened one level: `amount`, `v.balance`, `v.reserve.value` (a field that wraps a single primitive,
+//! like `Balance { value }`), `return0`, `return0.owner`. A `TxContext` argument becomes `sender`. Object ids (`UID`)
+//! are left out: they are unique per object and would only produce noise.
+
+use crate::daikon::{DtraceWriter, Kind, Rep, Value, Var};
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// The parameter names of the package's functions, by (module name, function name).
+#[derive(Debug, Default)]
+pub struct Signatures {
+    pub params: BTreeMap<(String, String), Vec<String>>,
+    /// The package's module names, without test-only modules.
+    pub modules: BTreeSet<String>,
+    /// The module path prefix used in program point names (the package name, e.g. `toy_vault`).
+    pub package: String,
+}
+
+impl Signatures {
+    /// Reads `build/<package>/debug_info/*.json` (written by `sui move build`/`test`) and the sources it points at.
+    /// Each function's `definition_location` is the byte span of its name in the source file.
+    pub fn load(package_dir: &Path, package: &str) -> Result<Self, String> {
+        let dir = package_dir.join("build").join(package).join("debug_info");
+        let mut sig = Signatures { package: package.to_string(), ..Default::default() };
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e} (build the package first)", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let info: Json = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let source_path = info["from_file_path"].as_str().unwrap_or_default();
+            // Test-only modules (the package's tests/ directory) are harnesses, not code to specify.
+            if source_path.contains("/tests/") {
+                continue;
+            }
+            // `module_name` is `[address, name]`.
+            let Some(module) = info["module_name"].get(1).and_then(Json::as_str).or_else(|| info["module_name"].as_str()) else { continue };
+            let source = std::fs::read(source_path).or_else(|_| std::fs::read(package_dir.join(source_path))).map_err(|e| format!("{source_path}: {e}"))?;
+            sig.modules.insert(module.to_string());
+            for f in info["function_map"].as_object().into_iter().flatten().map(|(_, f)| f) {
+                let (Some(start), Some(end)) = (f["definition_location"]["start"].as_u64(), f["definition_location"]["end"].as_u64()) else { continue };
+                let Some(name) = source.get(start as usize..end as usize).and_then(|b| std::str::from_utf8(b).ok()) else { continue };
+                let params = f["parameters"].as_array().into_iter().flatten()
+                    .filter_map(|p| p[0].as_str())
+                    .map(|p| p.split('#').next().unwrap_or(p).to_string())
+                    .collect();
+                sig.params.insert((module.to_string(), name.to_string()), params);
+            }
+        }
+        if sig.modules.is_empty() {
+            return Err(format!("no modules found in {}", dir.display()));
+        }
+        Ok(sig)
+    }
+}
+
+/// What converting traces produced, besides the samples themselves.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub returned: u64,
+    pub aborted: u64,
+    /// Samples dropped because their variables didn't match the first sample of the same point.
+    pub skipped: Vec<String>,
+}
+
+/// An open call to one of the package's functions.
+struct Open {
+    frame_id: u64,
+    module: String,
+    function: String,
+    pre: Vec<(Var, Value)>,
+    /// `&mut` arguments: parameter name, the root location they point to, and the object now.
+    muts: Vec<(String, Json, Json)>,
+    /// By-value and `&` arguments, unchanged by the call.
+    fixed: Vec<(Var, Value)>,
+}
+
+/// Converts the events of one trace file (already decompressed) into samples.
+pub fn convert(trace: &str, sig: &Signatures, w: &mut DtraceWriter, stats: &mut Stats) -> Result<(), String> {
+    let mut open: Vec<Open> = Vec::new();
+    let mut last_pop: Option<u64> = None;
+    for (n, line) in trace.lines().enumerate() {
+        if n == 0 || line.is_empty() {
+            continue; // the {"version": N} header
+        }
+        let event: Json = serde_json::from_str(line).map_err(|e| format!("trace line {}: {e}", n + 1))?;
+        if let Some(f) = event.get("OpenFrame").map(|o| &o["frame"]) {
+            let module = f["module"]["name"].as_str().unwrap_or_default();
+            let function = f["function_name"].as_str().unwrap_or_default();
+            if !sig.modules.contains(module) {
+                continue;
+            }
+            let Some(names) = sig.params.get(&(module.to_string(), function.to_string())) else { continue };
+            let frame_id = f["frame_id"].as_u64().unwrap_or_default();
+            let mut call = Open { frame_id, module: module.into(), function: function.into(), pre: vec![], muts: vec![], fixed: vec![] };
+            for (name, arg) in names.iter().zip(f["parameters"].as_array().into_iter().flatten()) {
+                if let Some(r) = arg.get("MutRef") {
+                    let flat = flatten(name, &r["snapshot"]);
+                    call.pre.extend(flat);
+                    call.muts.push((name.clone(), root_of(&r["location"]), r["snapshot"].clone()));
+                } else {
+                    let value = arg.get("ImmRef").map(|r| &r["snapshot"]).or_else(|| arg.get("RuntimeValue").map(|r| &r["value"]));
+                    if let Some(value) = value {
+                        let flat = flatten(name, value);
+                        call.pre.extend(flat.clone());
+                        call.fixed.extend(flat);
+                    }
+                }
+            }
+            open.push(call);
+        } else if let Some(write) = event.get("Effect").and_then(|e| e.get("Write")) {
+            let root = root_of(&write["location"]);
+            let after = &write["root_value_after_write"]["RuntimeValue"]["value"];
+            for call in open.iter_mut() {
+                for (_, r, now) in call.muts.iter_mut() {
+                    if *r == root {
+                        *now = after.clone();
+                    }
+                }
+            }
+        } else if let Some(pop) = event.get("Effect").and_then(|e| e.get("Pop")) {
+            last_pop = pop["RuntimeValue"]["value"]["value"].as_u64().filter(|_| pop["RuntimeValue"]["value"]["type"] == "U64");
+        } else if let Some(close) = event.get("CloseFrame") {
+            let id = close["frame_id"].as_u64().unwrap_or_default();
+            if open.last().map(|c| c.frame_id) != Some(id) {
+                continue;
+            }
+            let call = open.pop().unwrap();
+            let mut post = call.fixed.clone();
+            for (name, _, now) in &call.muts {
+                post.extend(flatten(name, now));
+            }
+            let mut returns = Vec::new();
+            for (i, r) in close["return_"].as_array().into_iter().flatten().enumerate() {
+                if let Some(v) = r.get("RuntimeValue") {
+                    returns.extend(flatten(&format!("return{i}"), &v["value"]).into_iter().map(|(mut var, val)| {
+                        var.kind = Kind::Return;
+                        (var, val)
+                    }));
+                }
+            }
+            match w.record_return(&format!("{}::{}", sig.package, call.module), &call.function, &call.pre, &post, &returns) {
+                Ok(()) => stats.returned += 1,
+                Err(e) => stats.skipped.push(e),
+            }
+        } else if let Some(err) = event.get("Effect").and_then(|e| e.get("ExecutionError")) {
+            // Every open call of ours aborted; only the innermost owns the code.
+            let code = if err.as_str() == Some("ABORTED") { last_pop } else { None };
+            for (i, call) in open.drain(..).rev().enumerate() {
+                let c = if i == 0 { code } else { None };
+                match w.record_abort(&format!("{}::{}", sig.package, call.module), &call.function, &call.pre, c) {
+                    Ok(()) => stats.aborted += 1,
+                    Err(e) => stats.skipped.push(e),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The local a location points into: `{"Indexed": [{"Local": [0, 1]}, 2]}` → `{"Local": [0, 1]}`.
+fn root_of(location: &Json) -> Json {
+    let mut l = location;
+    while let Some(inner) = l.get("Indexed").and_then(|i| i.get(0)) {
+        l = inner;
+    }
+    l.clone()
+}
+
+/// One value as Daikon variables named from `name`.
+fn flatten(name: &str, v: &Json) -> Vec<(Var, Value)> {
+    let param = |rep, move_type: &str, value| {
+        vec![(Var { name: name.to_string(), move_type: move_type.to_string(), rep, kind: Kind::Param }, value)]
+    };
+    match v["type"].as_str() {
+        Some(t @ ("U8" | "U16" | "U32" | "U64" | "U128" | "U256")) => param(Rep::Int, &t.to_lowercase(), int_value(&v["value"])),
+        Some("Bool") => param(Rep::Bool, "bool", Value::Bool(v["value"].as_bool().unwrap_or_default())),
+        Some("Address") => param(Rep::Str, "address", Value::Address(short_address(v["value"].as_str().unwrap_or_default()))),
+        Some("Vector") => {
+            let items = v["value"].as_array().cloned().unwrap_or_default();
+            // Byte vectors are names, hashes and ids: equality noise, not arithmetic.
+            let ints: Option<Vec<i128>> = items.iter().map(|x| matches!(x["type"].as_str(), Some("U16" | "U32" | "U64" | "U128")).then(|| x["value"].as_u64().map(|n| n as i128)).flatten()).collect();
+            match ints {
+                Some(xs) if !items.is_empty() => vec![(Var { name: format!("{name}[..]"), move_type: "vector".into(), rep: Rep::IntArray, kind: Kind::Param }, Value::IntVec(xs))],
+                _ => vec![],
+            }
+        }
+        Some("Struct") => {
+            let s = &v["value"];
+            let ty = &s["type_"];
+            if ty["module"] == "tx_context" && ty["name"] == "TxContext" {
+                let sender = s["fields"].as_array().into_iter().flatten().find(|f| f[0] == "sender").map(|f| &f[1]);
+                return sender.map(|s| flatten("sender", s)).unwrap_or_default();
+            }
+            let mut out = Vec::new();
+            for field in s["fields"].as_array().into_iter().flatten() {
+                let (Some(fname), fv) = (field[0].as_str(), &field[1]) else { continue };
+                if fv["type"] == "Struct" && fv["value"]["type_"]["module"] == "object" && fv["value"]["type_"]["name"] == "UID" {
+                    continue;
+                }
+                let path = format!("{name}.{fname}");
+                if fv["type"] == "Struct" {
+                    // One more level only for a wrapper around a single primitive (Balance { value }, ID { bytes }).
+                    let inner = fv["value"]["fields"].as_array().cloned().unwrap_or_default();
+                    if let [single] = inner.as_slice() {
+                        if single[1]["type"] != "Struct" {
+                            out.extend(flatten(&format!("{path}.{}", single[0].as_str().unwrap_or("value")), &single[1]).into_iter().map(field_kind));
+                        }
+                    }
+                } else {
+                    out.extend(flatten(&path, fv).into_iter().map(field_kind));
+                }
+            }
+            out
+        }
+        _ => vec![],
+    }
+}
+
+fn field_kind((mut var, value): (Var, Value)) -> (Var, Value) {
+    if let Some((enclosing, field)) = var.name.rsplit_once('.') {
+        var.kind = Kind::Field { enclosing: enclosing.to_string(), field: field.to_string() };
+    }
+    (var, value)
+}
+
+/// Integers arrive as JSON numbers, or as strings when too large for one.
+fn int_value(v: &Json) -> Value {
+    if let Some(n) = v.as_u64() {
+        return Value::Int(n as i128);
+    }
+    match v.as_str().map(|s| s.parse::<i128>()) {
+        Some(Ok(n)) => Value::Int(n),
+        Some(Err(_)) => Value::Big(v.as_str().unwrap_or_default().to_string()),
+        None => Value::Missing,
+    }
+}
+
+/// `0000…00a11ce` → `0xa11ce`.
+fn short_address(hex: &str) -> String {
+    let t = hex.trim_start_matches("0x").trim_start_matches('0');
+    format!("0x{}", if t.is_empty() { "0" } else { t })
+}
+
+/// Decompresses one `traces/*.json.zst` file.
+pub fn read_trace(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let raw = if path.extension().and_then(|e| e.to_str()) == Some("zst") { zstd::decode_all(&bytes[..]).map_err(|e| e.to_string())? } else { bytes };
+    String::from_utf8(raw).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sig() -> Signatures {
+        let mut s = Signatures { package: "toy".into(), ..Default::default() };
+        s.modules.insert("vault".into());
+        s.params.insert(("vault".into(), "deposit".into()), vec!["v".into(), "amount".into()]);
+        s
+    }
+
+    fn vault(balance: u64) -> Json {
+        json!({"type": "Struct", "value": {"type_": {"module": "vault", "name": "Vault"}, "fields": [
+            ["id", {"type": "Struct", "value": {"type_": {"module": "object", "name": "UID"}, "fields": []}}],
+            ["owner", {"type": "Address", "value": "00000000000000000000000000000000000000000000000000000000000a11ce"}],
+            ["balance", {"type": "U64", "value": balance}],
+        ]}})
+    }
+
+    fn lines(events: &[Json]) -> String {
+        std::iter::once("{\"version\":3}".to_string()).chain(events.iter().map(|e| e.to_string())).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_returning_call_records_pre_and_post_state() {
+        let loc = json!({"Local": [0, 1]});
+        let trace = lines(&[
+            json!({"OpenFrame": {"frame": {"frame_id": 7, "function_name": "deposit", "module": {"name": "vault"},
+                "parameters": [{"MutRef": {"location": loc, "snapshot": vault(10)}}, {"RuntimeValue": {"value": {"type": "U64", "value": 5}}}]}}}),
+            json!({"Effect": {"Write": {"location": {"Indexed": [loc, 2]}, "root_value_after_write": {"RuntimeValue": {"value": vault(15)}}}}}),
+            json!({"CloseFrame": {"frame_id": 7, "return_": []}}),
+        ]);
+        let mut w = DtraceWriter::new();
+        let mut stats = Stats::default();
+        convert(&trace, &sig(), &mut w, &mut stats).unwrap();
+        assert_eq!(stats.returned, 1);
+        let t = w.finish();
+        assert!(t.contains("toy.vault.deposit():::ENTER\nthis_invocation_nonce\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\namount\n5\n1\n"), "{t}");
+        assert!(t.contains("toy.vault.deposit():::EXIT0\nthis_invocation_nonce\n1\namount\n5\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n15\n1\n"), "{t}");
+        assert!(!t.contains("v.id"));
+    }
+
+    #[test]
+    fn an_abort_records_its_code() {
+        let trace = lines(&[
+            json!({"OpenFrame": {"frame": {"frame_id": 3, "function_name": "deposit", "module": {"name": "vault"},
+                "parameters": [{"MutRef": {"location": {"Local": [0, 1]}, "snapshot": vault(10)}}, {"RuntimeValue": {"value": {"type": "U64", "value": 500}}}]}}}),
+            json!({"Effect": {"Pop": {"RuntimeValue": {"value": {"type": "U64", "value": 1}}}}}),
+            json!({"Effect": {"ExecutionError": "ABORTED"}}),
+        ]);
+        let mut w = DtraceWriter::new();
+        let mut stats = Stats::default();
+        convert(&trace, &sig(), &mut w, &mut stats).unwrap();
+        assert_eq!((stats.returned, stats.aborted), (0, 1));
+        assert!(w.finish().contains("toy.vault.deposit():::ABORT\nthis_invocation_nonce\n1\nv.owner\n\"0xa11ce\"\n1\nv.balance\n10\n1\namount\n500\n1\nabort_code\n1\n1\n"));
+    }
+
+    #[test]
+    fn other_modules_are_ignored() {
+        let trace = lines(&[json!({"OpenFrame": {"frame": {"frame_id": 1, "function_name": "split", "module": {"name": "balance"}, "parameters": []}}})]);
+        let mut w = DtraceWriter::new();
+        let mut stats = Stats::default();
+        convert(&trace, &sig(), &mut w, &mut stats).unwrap();
+        assert_eq!(stats, Stats::default());
+    }
+
+    #[test]
+    fn addresses_are_shortened() {
+        assert_eq!(short_address("00000000000000000000000000000000000000000000000000000000000a11ce"), "0xa11ce");
+        assert_eq!(short_address("0000"), "0x0");
+    }
+}

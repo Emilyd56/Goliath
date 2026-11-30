@@ -132,13 +132,14 @@ impl DtraceWriter {
         self.sample(&stem, Point::Exit, nonce, post.iter().chain(returns.iter()))
     }
 
-    /// Records a call that aborted with `code`: its parameters and readable state before the call.
-    pub fn record_abort(&mut self, module: &str, function: &str, pre: &[(Var, Value)], code: u64) -> Result<(), String> {
+    /// Records a call that aborted: its parameters and readable state before the call, and the abort code (`None`
+    /// for a VM failure with no code, such as an arithmetic overflow).
+    pub fn record_abort(&mut self, module: &str, function: &str, pre: &[(Var, Value)], code: Option<u64>) -> Result<(), String> {
         self.nonce += 1;
         let nonce = self.nonce;
         let stem = ppt_stem(module, function);
         let code_var = Var { name: "abort_code".into(), move_type: "u64".into(), rep: Rep::Int, kind: Kind::Return };
-        let code_val = Value::Int(code as i128);
+        let code_val = code.map_or(Value::Missing, |c| Value::Int(c as i128));
         self.sample(&stem, Point::Abort, nonce, pre.iter().chain(std::iter::once(&(code_var, code_val))))
     }
 
@@ -269,7 +270,7 @@ mod tests {
     #[test]
     fn an_abort_goes_to_its_own_point_with_the_code() {
         let mut w = DtraceWriter::new();
-        w.record_abort("m::n", "f", &[(param("amount", "u64", Rep::Int), Value::Int(99))], 3).unwrap();
+        w.record_abort("m::n", "f", &[(param("amount", "u64", Rep::Int), Value::Int(99))], Some(3)).unwrap();
         let t = w.finish();
         assert!(t.contains("ppt m.n.f():::ABORT\nppt-type point\n"));
         assert!(t.contains("abort_code\n3\n1\n"));

@@ -78,7 +78,7 @@ fn main() {
                         post.extend(state(v));
                         w.record_return("toy_vault::vault", "deposit", &pre, &post, &[]).unwrap();
                     } else {
-                        w.record_abort("toy_vault::vault", "deposit", &pre, 1).unwrap();
+                        w.record_abort("toy_vault::vault", "deposit", &pre, Some(1)).unwrap();
                     }
                 } else {
                     let sender = OWNERS[rng.below(3) as usize];
@@ -86,9 +86,9 @@ fn main() {
                     let mut pre = vec![(amount_var.clone(), Value::Int(amount as i128)), (sender_var.clone(), Value::Address(sender.into()))];
                     pre.extend(state(v));
                     if sender != v.owner {
-                        w.record_abort("toy_vault::vault", "withdraw", &pre, 2).unwrap();
+                        w.record_abort("toy_vault::vault", "withdraw", &pre, Some(2)).unwrap();
                     } else if amount > v.balance {
-                        w.record_abort("toy_vault::vault", "withdraw", &pre, 3).unwrap();
+                        w.record_abort("toy_vault::vault", "withdraw", &pre, Some(3)).unwrap();
                     } else {
                         v.balance -= amount;
                         let mut post = vec![(amount_var, Value::Int(amount as i128)), (sender_var, Value::Address(sender.into()))];

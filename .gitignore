@@ -17,3 +17,5 @@ Cargo.lock
 Thumbs.db 
 # Move build output
 build/
+traces/
+*.dtrace

@@ -1,0 +1,72 @@
+
+===========================================================================
+toy_vault.vault.deposit():::ABORT
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+abort_code == 1
+amount != v.balance
+amount != v.cap
+amount > abort_code
+v.balance <= v.cap
+v.balance > abort_code
+v.cap > abort_code
+===========================================================================
+toy_vault.vault.deposit():::ENTER
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+amount != v.balance
+amount < v.cap
+v.balance < v.cap
+===========================================================================
+toy_vault.vault.deposit():::EXIT
+v.owner == orig(v.owner)
+v.cap == orig(v.cap)
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance <= v.cap
+v.balance >= orig(amount)
+v.balance >= orig(v.balance)
+v.cap > orig(amount)
+v.cap > orig(v.balance)
+v.balance - orig(amount) - orig(v.balance) == 0
+===========================================================================
+toy_vault.vault.new():::ENTER
+sender one of { "0xa11ce", "0xb0b", "0xca401" }
+===========================================================================
+toy_vault.vault.new():::EXIT
+return0.owner == orig(sender)
+return0.cap == orig(cap)
+return0.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+return0.balance == 0
+return0.balance < return0.cap
+===========================================================================
+toy_vault.vault.withdraw():::ABORT
+sender one of { "0xa11ce", "0xb0b", "0xca401" }
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance >= 0
+abort_code one of { 2, 3 }
+amount != v.balance
+amount != v.cap
+v.balance <= v.cap
+v.balance != abort_code
+v.cap > abort_code
+===========================================================================
+toy_vault.vault.withdraw():::ENTER
+sender == v.owner
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+amount < v.balance
+amount < v.cap
+v.balance <= v.cap
+===========================================================================
+toy_vault.vault.withdraw():::EXIT
+v.owner == orig(sender)
+v.owner == orig(v.owner)
+v.cap == orig(v.cap)
+return0 == orig(amount)
+v.owner one of { "0xa11ce", "0xb0b", "0xca401" }
+v.balance < v.cap
+v.balance != return0
+v.balance <= orig(v.balance)
+v.cap > return0
+v.cap >= orig(v.balance)
+return0 < orig(v.balance)
+v.balance + return0 - orig(v.balance) == 0
+Exiting Daikon.

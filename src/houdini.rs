@@ -474,7 +474,11 @@ pub fn sui_prover(dir: &Path) -> Result<(bool, String), String> {
         }
     }
     let out = cmd.output().map_err(|e| format!("running sui-prover: {e}"))?;
-    Ok((out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if text.contains("sui-prover: not found") || text.contains("sui-prover: command not found") {
+        return Err("sui-prover isn't on PATH (it installs to ~/.cargo/bin)".into());
+    }
+    Ok((out.status.success(), text))
 }
 
 #[cfg(test)]

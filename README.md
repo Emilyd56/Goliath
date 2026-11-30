@@ -51,6 +51,37 @@ It also proves exactly when each function aborts, matching the vault's `assert!`
 
 See [`examples/toy_vault/goliath_specs/REPORT.md`](examples/toy_vault/goliath_specs/REPORT.md).
 
+## Fixtures: real packages
+
+Most real packages can't be driven by discovering a constructor: they need shared objects, capabilities, a clock,
+generic coin types, hot potatoes. A package can add `tests/goliath_fixture.move`:
+
+```move
+#[test_only]
+module my_pkg::goliath_fixture;
+
+public struct World { sc: Scenario }
+public fun setup(): World { /* create and share everything, as your own tests do */ }
+public fun teardown(w: World) { let World { sc } = w; sc.end(); }
+
+// Actions: any name starting act_, a &mut World plus integers, bools and addresses.
+public fun act_spend(w: &mut World, amount: u64, who: address) {
+    w.sc.next_tx(who);
+    let mut b = w.sc.take_shared<Box<COIN>>();
+    balance::destroy_for_testing(b.spend(amount % 400, w.sc.ctx()));
+    ts::return_shared(b);
+}
+```
+
+Goliath then fuzzes the actions instead. The traces still record every call the actions make into the package's own
+modules, so the specs are about the real functions, generic ones included (specs carry the type parameters). Actions
+that take an `address` get one of `@0xA11CE`, `@0xB0B`, `@0xCA401`, so use those as the fixture's roles.
+
+[`examples/spend_box`](examples/spend_box) is a generic shared `Box<phantom T>` holding a `Balance<T>`. Goliath proves
+that `spend` returns exactly the amount asked for and raises `spent` by exactly that amount, that only the spender can
+spend and the limit never drops below what's spent, and that `raise_limit` aborts exactly when the sender isn't the
+owner or the new limit is lower. It also names the two aborts it can't describe yet, with their lines.
+
 ## Usage
 
 ```
@@ -62,7 +93,7 @@ goliath prove <package-dir>                         # Daikon + spec generation +
 
 ## Setup (Linux or WSL)
 
-- Rust, and the `sui` CLI (tested with 1.64).
+- Rust, and the `sui` CLI (tested with 1.64 and 1.83; set `SUI_BIN` to pick one).
 - Java 17+ and [Daikon](https://plse.cs.washington.edu/daikon/) (tested with 5.9.0). Goliath looks for
   `~/tools/daikon-5.9.0/daikon.jar`, or set `DAIKON_JAR`.
 - The Sui Prover, built from source (`cargo install --locked --path crates/sui-prover`), with Z3 and
@@ -95,18 +126,26 @@ cargo build --release
   2. abort conditions: what held before every successful call becomes `asserts`, and `ignore_abort` goes. A too-strict
      one is refuted and dropped; an abort nothing covers is reported with its source line, and that function keeps
      `ignore_abort`;
-  3. minimizing: each proven abort condition is removed in turn, and stays out if the function remains fully
-     described.
+  3. minimizing: proven abort conditions are removed (one per function per round, all functions at once), and a
+     removal stands if the function remains fully described.
+
+  The prover runs on a sources-only copy of the package (`goliath_specs/package/`): it compiles dependencies in test
+  mode, and its pinned Sui framework can differ from the CLI's in test-only helpers. Each spec module repeats its
+  module's imports, and when a target reaches code whose prover spec writes ghost variables (`sui::transfer`), the loop
+  adds the declarations the prover asks for and reruns.
 - **Candidate shaping**: pairwise sums of numeric values are recorded so cap checks (`balance + amount <= cap`)
-  become candidates; each strict inequality also gets a non-strict twin; candidates true for any unsigned values are
-  dropped.
+  become candidates; each strict inequality also gets a non-strict twin; candidates true for any unsigned values, and
+  restatements of a candidate already kept (compared in a canonical form), are dropped.
 
 ## Limits (today)
 
-- Proving takes minutes, because every Houdini round is a full prover run.
-- Fields need a public accessor (or a `#[test_only]` one); otherwise the candidate is listed as not translated.
-- No generic functions, and only constructors whose arguments are plain values. Objects are built only through
-  the package's own constructors.
+- Proving takes minutes on a small package and much longer on a large one: every Houdini round is a full prover run.
+- Fields need a public accessor (or a `#[test_only]` one), read one level deep; `Balance`/`Coin` amounts read through
+  `.value()`. Otherwise the candidate is listed as not translated.
+- Without a fixture, generic functions aren't fuzzed, and objects are built only through constructors whose arguments
+  are plain values. Vectors aren't traced.
+- Conditions with products (`amount * bps / 10000`) aren't inferred, so aborts that depend on them are reported, not
+  described.
 - Random fuzzing reaches shallow states. A candidate refuted by the prover is never wrong, but a property that needs
   a deep state to show up may never become a candidate.
 

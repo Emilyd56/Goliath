@@ -150,11 +150,12 @@ fn term_expr(t: &Term, f: &Function, pkg: &Package, tys: &BTreeMap<String, Strin
         Some((h, rest)) => (h, Some(rest)),
         None => (t.name.as_str(), None),
     };
-    let base = if head == "return0" {
+    let base = if let Some(i) = head.strip_prefix("return").and_then(|n| n.parse::<usize>().ok()) {
         if t.orig {
             return Err("orig() of a return value".into());
         }
-        "result".to_string()
+        // One return value is `result`; a tuple is destructured into `result0`, `result1`, ...
+        if crate::harness::tuple_of_plain(&f.returns).is_some() { format!("result{i}") } else { "result".to_string() }
     } else {
         let (pname, pty) = f.params.iter().find(|(n, _)| n == head).ok_or_else(|| format!("{head} is not a parameter of {}", f.name))?;
         let mutable = pty.starts_with("&mut ");
@@ -281,15 +282,20 @@ pub fn package_files(pkg: &Package, package_path: &str, set: &SpecSet, keep: &dy
                 }
             }
             let args = f.params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+            let tuple = crate::harness::tuple_of_plain(&f.returns).map(|n| (0..n).map(|i| format!("result{i}")).collect::<Vec<_>>().join(", "));
             if f.returns.is_empty() {
                 let _ = writeln!(s, "    {module}::{fname}({args});");
+            } else if let Some(names) = &tuple {
+                let _ = writeln!(s, "    let ({names}) = {module}::{fname}({args});");
             } else {
                 let _ = writeln!(s, "    let result = {module}::{fname}({args});");
             }
             for c in &ensures {
                 let _ = writeln!(s, "    ensures({}); // goliath#{}: {}", c.expr, c.id, c.daikon);
             }
-            if !f.returns.is_empty() {
+            if let Some(names) = &tuple {
+                let _ = writeln!(s, "    ({names})");
+            } else if !f.returns.is_empty() {
                 s.push_str("    result\n");
             }
             s.push_str("}\n\n");

@@ -138,6 +138,13 @@ fn split_top_level(s: &str) -> Vec<String> {
 
 const INTS: [&str; 6] = ["u8", "u16", "u32", "u64", "u128", "u256"];
 
+/// The element count of a tuple type made only of integers, bools and addresses (`(u64, u64)` → 2).
+pub fn tuple_of_plain(ty: &str) -> Option<usize> {
+    let inner = ty.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let parts = split_top_level(inner);
+    parts.iter().all(|p| INTS.contains(&p.trim()) || p.trim() == "bool" || p.trim() == "address").then_some(parts.len())
+}
+
 /// How the harness fills one parameter.
 #[derive(Clone, Debug, PartialEq)]
 enum Arg {
@@ -186,8 +193,8 @@ pub fn generate(pkg: &Package) -> (String, Vec<(String, String)>) {
         }
         let args: Option<Vec<Arg>> = f.params.iter().map(|(_, t)| classify(t, &objects)).collect();
         match args {
-            Some(a) if f.returns.is_empty() || !f.returns.starts_with('(') => ops.push((f, a)),
-            Some(_) => skipped.push((format!("{}::{}", f.module, f.name), "returns a tuple".to_string())),
+            Some(a) if !f.returns.starts_with('(') || tuple_of_plain(&f.returns).is_some() => ops.push((f, a)),
+            Some(_) => skipped.push((format!("{}::{}", f.module, f.name), "returns a tuple holding an object".to_string())),
             None => skipped.push((format!("{}::{}", f.module, f.name), "has a parameter type the harness can't build".to_string())),
         }
     }
@@ -285,6 +292,8 @@ fun ctx(state: &mut u64): TxContext {
             let invocation = format!("{}::{}({})", f.module, f.name, call.join(", "));
             if f.returns.is_empty() {
                 let _ = writeln!(s, "            {invocation};");
+            } else if let Some(n) = tuple_of_plain(&f.returns) {
+                let _ = writeln!(s, "            let ({}) = {invocation};", vec!["_"; n].join(", "));
             } else if is_struct(&f.returns) || f.returns.contains('<') {
                 let _ = writeln!(s, "            std::unit_test::destroy({invocation});");
             } else {

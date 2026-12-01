@@ -190,6 +190,12 @@ fn split_top_level(s: &str) -> Vec<String> {
 const INTS: [&str; 6] = ["u8", "u16", "u32", "u64", "u128", "u256"];
 
 /// The element count of a tuple type made only of integers, bools and addresses (`(u64, u64)` → 2).
+/// The number of values a tuple type holds, whatever their types (`(Pass<Q>, Setup)` -> 2); `None` for one value.
+pub fn tuple_arity(ty: &str) -> Option<usize> {
+    let inner = ty.trim().strip_prefix('(')?.strip_suffix(')')?;
+    Some(split_top_level(inner).len())
+}
+
 pub fn tuple_of_plain(ty: &str) -> Option<usize> {
     let inner = ty.trim().strip_prefix('(')?.strip_suffix(')')?;
     let parts = split_top_level(inner);

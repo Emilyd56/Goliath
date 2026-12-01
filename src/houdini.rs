@@ -332,7 +332,15 @@ fn run_jobs(dirs: &[PathBuf], prove: Prove, jobs: usize) -> Vec<Result<(bool, St
 
 fn first_error(output: &str) -> String {
     let clean = strip_ansi(output);
-    clean.lines().find(|l| l.starts_with("error")).or_else(|| clean.lines().last()).unwrap_or("no output").trim().to_string()
+    if let Some(l) = clean.lines().find(|l| l.starts_with("error")) {
+        return l.trim().to_string();
+    }
+    // The prover can write Boogie that Boogie itself rejects, for example when the code reaches a Sui native it has
+    // no model of: `....bpl(7468,4): Error: call to undeclared procedure: $2_protocol_config_is_feature_enabled`.
+    if let Some(l) = clean.lines().find(|l| l.contains(".bpl(") && l.contains("): Error: ")) {
+        return format!("the prover's own Boogie translation is broken: {}", l.split("): Error: ").nth(1).unwrap_or("").trim());
+    }
+    clean.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim().to_string()
 }
 
 /// The verdicts so far, as an outcome: undecided postconditions are Pending, undecided abort conditions Unchecked.
@@ -630,6 +638,12 @@ mod tests {
     use super::*;
 
     const OUTPUT: &str = "✅ vault_specs::withdraw_spec_Check\nerror: prover::ensures does not hold\n   ┌─ ./sources/vault_specs.move:3:5\n   │\n3 │     ensures(v.balance() != result);\n❌ vault_specs::withdraw_spec_Assume (1.3s)\n";
+
+    #[test]
+    fn a_broken_boogie_translation_is_named() {
+        let out = "🔄 vault_specs::withdraw_spec_Check\n[internal] boogie exited with compilation errors:\noutput/vault_specs::withdraw_spec_Check.bpl(7468,4): Error: call to undeclared procedure: $2_protocol_config_is_feature_enabled\n1 name resolution errors detected in output/x.bpl\n\n";
+        assert_eq!(first_error(out), "the prover's own Boogie translation is broken: call to undeclared procedure: $2_protocol_config_is_feature_enabled");
+    }
 
     #[test]
     fn maps_a_refuted_line_to_its_candidate() {

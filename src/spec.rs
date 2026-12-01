@@ -162,8 +162,8 @@ fn term_expr(t: &Term, f: &Function, pkg: &Package, tys: &BTreeMap<String, Strin
         if t.orig {
             return Err("orig() of a return value".into());
         }
-        // One return value is `result`; a tuple is destructured into `result0`, `result1`, ...
-        if crate::harness::tuple_of_plain(&f.returns).is_some() { format!("result{i}") } else { "result".to_string() }
+        // One return value is `result`; a tuple (of any types: a spec may return objects) is destructured into `result0`, `result1`, ...
+        if crate::harness::tuple_arity(&f.returns).is_some() { format!("result{i}") } else { "result".to_string() }
     } else {
         let (pname, pty) = f.params.iter().find(|(n, _)| n == head).ok_or_else(|| format!("{head} is not a parameter of {}", f.name))?;
         let mutable = pty.starts_with("&mut ");
@@ -314,7 +314,7 @@ pub fn package_files(
                 }
             }
             let args = f.params.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
-            let tuple = crate::harness::tuple_of_plain(&f.returns).map(|n| (0..n).map(|i| format!("result{i}")).collect::<Vec<_>>().join(", "));
+            let tuple = crate::harness::tuple_arity(&f.returns).map(|n| (0..n).map(|i| format!("result{i}")).collect::<Vec<_>>().join(", "));
             // Generic calls name their type arguments: a type parameter may appear only in the return type.
             let call = format!("{module}::{fname}{}({args})", f.type_args());
             if f.returns.is_empty() {
@@ -374,6 +374,13 @@ mod tests {
         let p = pkg();
         let func = p.functions.iter().find(|x| x.name == f).unwrap().clone();
         render(&i, &func, &p, &tys())
+    }
+
+    #[test]
+    fn a_tuple_of_objects_is_destructured() {
+        assert_eq!(crate::harness::tuple_arity("(Pass<Q>, Setup)"), Some(2));
+        assert_eq!(crate::harness::tuple_arity("(Table<u64, vector<u8>>, bool, u64)"), Some(3));
+        assert_eq!(crate::harness::tuple_arity("Pass<Q>"), None);
     }
 
     #[test]

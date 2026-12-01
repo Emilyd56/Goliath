@@ -607,8 +607,10 @@ pub fn sui_prover(dir: &Path) -> Result<(bool, String), String> {
     // each error next to the spec line that follows it.
     // The per-check time limit: the prover's own default (45 s here) is tight for specs with dozens of conditions.
     let timeout = std::env::var("GOLIATH_TIMEOUT").ok().and_then(|t| t.parse::<u32>().ok()).unwrap_or(120);
+    // Boogie stops after 5 failures per spec by default, so a function with 40 wrong candidates took 8 rounds to
+    // clear. Asking for every failure lets one round drop them all.
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", &format!("sui-prover --timeout {timeout} 2>&1")]);
+    cmd.args(["-c", &format!("sui-prover --timeout {timeout} --boogie-config errorLimit:10000 2>&1")]);
     cmd.current_dir(dir);
     for (var, default) in [("BOOGIE_EXE", format!("{home}/tools/boogie-asym")), ("Z3_EXE", format!("{home}/bin/z3")), ("DOTNET_ROOT", format!("{home}/.dotnet"))] {
         if std::env::var_os(var).is_none() {

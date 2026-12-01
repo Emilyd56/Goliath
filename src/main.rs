@@ -19,6 +19,8 @@
 //!     --only <fn>[,<fn>...]   check only these functions (`name` or `module::name`): fewer specs per prover call,
 //!                             so each gets the prover's full attention and a run takes a fraction of the time
 //!     --timeout <seconds>     prover time limit per call (default 120, or GOLIATH_TIMEOUT)
+//!     --budget <90m|2h|...>   start no new prover round after this long; the report keeps what was proven
+//!     --jobs <n>              prover jobs at once, one per function (default 3; each takes about 1 GB)
 //!
 //!   Option for fuzz and run:
 //!     --with-tests            also trace the package's own unit tests and learn from those runs too: tests reach
@@ -32,8 +34,9 @@ use goliath::{harness, invariants, spec};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>\n\noptions for run and prove: --only <fn>[,<fn>...]  --timeout <seconds>\noption for run and fuzz: --with-tests";
+const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>\n\noptions for run and prove: --only <fn>[,<fn>...]  --timeout <seconds>  --budget <90m|2h>  --jobs <n>\noption for run and fuzz: --with-tests";
 
 fn main() -> ExitCode {
     let (args, opts) = match parse_options(std::env::args().skip(1).collect()) {
@@ -43,13 +46,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (only, with_tests) = (&opts.only, opts.with_tests);
+    let with_tests = opts.with_tests;
     let num = |i: usize, default: u32| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
     let result = match args.first().map(String::as_str) {
-        Some("run") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25), with_tests).and_then(|()| prove(Path::new(&args[1]), only)),
+        Some("run") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25), with_tests).and_then(|()| prove(Path::new(&args[1]), &opts)),
         Some("fuzz") if args.len() >= 2 => fuzz(Path::new(&args[1]), num(2, 16), num(3, 25), with_tests),
         Some("trace") if args.len() >= 2 => trace(Path::new(&args[1]), args.get(2).map(PathBuf::from)),
-        Some("prove") if args.len() >= 2 => prove(Path::new(&args[1]), only),
+        Some("prove") if args.len() >= 2 => prove(Path::new(&args[1]), &opts),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -61,15 +64,38 @@ fn main() -> ExitCode {
     }
 }
 
-#[derive(Default)]
 struct Options {
     only: Vec<String>,
     with_tests: bool,
+    /// Prover jobs at once (default 3: each job holds a prover and Z3, about 1 GB).
+    jobs: usize,
+    budget: Option<Duration>,
+}
+
+/// "90m", "2h", "1h30m", or plain minutes.
+fn parse_budget(s: &str) -> Option<Duration> {
+    if let Ok(m) = s.parse::<u64>() {
+        return (m > 0).then(|| Duration::from_secs(m * 60));
+    }
+    let (mut total, mut num) = (0u64, String::new());
+    for ch in s.chars() {
+        match ch {
+            '0'..='9' => num.push(ch),
+            'h' | 'm' | 's' => {
+                let n: u64 = num.parse().ok()?;
+                total += n * match ch { 'h' => 3600, 'm' => 60, _ => 1 };
+                num.clear();
+            }
+            _ => return None,
+        }
+    }
+    (num.is_empty() && total > 0).then(|| Duration::from_secs(total))
 }
 
 /// Splits the options off the arguments. `--timeout` reaches the prover through GOLIATH_TIMEOUT.
 fn parse_options(raw: Vec<String>) -> Result<(Vec<String>, Options), String> {
-    let (mut args, mut opts) = (Vec::new(), Options::default());
+    let mut args = Vec::new();
+    let mut opts = Options { only: Vec::new(), with_tests: false, jobs: 3, budget: None };
     let mut it = raw.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -82,6 +108,12 @@ fn parse_options(raw: Vec<String>) -> Result<(Vec<String>, Options), String> {
                 std::env::set_var("GOLIATH_TIMEOUT", t);
             }
             "--with-tests" => opts.with_tests = true,
+            "--jobs" => {
+                opts.jobs = it.next().and_then(|j| j.parse::<usize>().ok()).filter(|j| *j > 0).ok_or("--jobs needs a number")?;
+            }
+            "--budget" => {
+                opts.budget = Some(it.next().as_deref().and_then(parse_budget).ok_or("--budget needs a duration like 90m, 2h or 1h30m")?);
+            }
             _ => args.push(a),
         }
     }
@@ -102,7 +134,8 @@ fn package_name(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| "Move.toml has no package name".to_string())
 }
 
-fn prove(dir: &Path, only: &[String]) -> Result<(), String> {
+fn prove(dir: &Path, opts: &Options) -> Result<(), String> {
+    let only = &opts.only[..];
     let package = package_name(dir)?;
     let pkg = harness::read_package(dir, &package)?;
     let dtrace_path = dir.join(format!("{package}.dtrace"));
@@ -139,14 +172,42 @@ fn prove(dir: &Path, only: &[String]) -> Result<(), String> {
     eprintln!("goliath: {n_ensures} candidate postconditions, {} candidate abort conditions ({} left out: see the report)", set.candidates.len() - n_ensures, set.skipped.len());
     let specs_dir = dir.join("goliath_specs");
     shadow_package(dir, &specs_dir.join("package"))?;
-    let outcome = houdini::run(&pkg, &set, &specs_dir, "package", &mut houdini::sui_prover, &mut |m| eprintln!("goliath: {m}"))?;
+    let settings = houdini::Settings { jobs: opts.jobs, deadline: opts.budget.map(|b| Instant::now() + b) };
+    eprintln!(
+        "goliath: {} prover jobs at once{}",
+        settings.jobs,
+        opts.budget.map(|b| format!(", time budget {} min", b.as_secs() / 60)).unwrap_or_default()
+    );
+    let report_path = specs_dir.join("REPORT.md");
+    let outcome = houdini::run(&pkg, &set, &specs_dir, "package", &houdini::sui_prover, &settings, &mut |m| eprintln!("goliath: {m}"), &mut |o| {
+        let _ = std::fs::write(&report_path, render_report(&package, only, &set, o, false));
+    })?;
+    let proven = |k: Kind| outcome.verdicts.iter().filter(|(c, v)| c.kind == k && *v == Verdict::Proven).count();
+    eprintln!(
+        "goliath: {} postconditions and {} abort conditions proven{} -> {}",
+        proven(Kind::Ensures),
+        proven(Kind::Asserts),
+        if outcome.stopped_early { " (stopped by the time budget)" } else { "" },
+        specs_dir.display()
+    );
+    std::fs::write(&report_path, render_report(&package, only, &set, &outcome, true)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// REPORT.md for an outcome; `done` is false while the run is still going (the report is rewritten every round).
+fn render_report(package: &str, only: &[String], set: &spec::SpecSet, outcome: &houdini::Outcome, done: bool) -> String {
     let verdicts = &outcome.verdicts;
     let proven_of = |k: Kind| verdicts.iter().filter(|(c, v)| c.kind == k && *v == Verdict::Proven).collect::<Vec<_>>();
     let (post, pre) = (proven_of(Kind::Ensures), proven_of(Kind::Asserts));
-    eprintln!("goliath: {} postconditions and {} abort conditions proven -> {}", post.len(), pre.len(), specs_dir.display());
+    let pending: Vec<_> = verdicts.iter().filter(|(_, v)| *v == Verdict::Pending).collect();
 
     let mut r = String::new();
     let _ = writeln!(r, "# Goliath report: {package}\n\nCandidates come from Daikon on fuzzing traces; only what the Sui Prover proved is in the specs.\n");
+    if !done {
+        let _ = writeln!(r, "**Still running.** This report is rewritten after every prover round; what it lists as proven stays proven.\n");
+    } else if outcome.stopped_early {
+        let _ = writeln!(r, "**Stopped by the time budget.** Everything listed as proven is proven; {} postconditions were never checked (see the end), and abort conditions are only listed for functions that got that far.\n", pending.len());
+    }
     if !only.is_empty() {
         let _ = writeln!(r, "Checked only: {}.\n", only.iter().map(|o| format!("`{o}`")).collect::<Vec<_>>().join(", "));
     }
@@ -195,12 +256,17 @@ fn prove(dir: &Path, only: &[String]) -> Result<(), String> {
             let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}`", c.module, c.function, c.id, c.daikon);
         }
     }
+    if !pending.is_empty() {
+        let _ = writeln!(r, "\n## Not checked yet\n");
+        for (c, _) in &pending {
+            let _ = writeln!(r, "- `{}::{}` goliath#{}: `{}`", c.module, c.function, c.id, c.daikon);
+        }
+    }
     let _ = writeln!(r, "\n## Not translated\n");
     for (f, text, why) in &set.skipped {
         let _ = writeln!(r, "- `{f}`: `{text}` ({why})");
     }
-    std::fs::write(specs_dir.join("REPORT.md"), r).map_err(|e| e.to_string())?;
-    Ok(())
+    r
 }
 
 /// The package as the prover should see it: `Move.toml` and `sources/` only. The prover compiles dependencies in test
@@ -336,4 +402,29 @@ fn trace(dir: &Path, out: Option<PathBuf>) -> Result<(), String> {
         if stats.skipped.is_empty() { String::new() } else { format!(" ({} samples skipped: {})", stats.skipped.len(), stats.skipped[0]) },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_time_budget() {
+        assert_eq!(parse_budget("90"), Some(Duration::from_secs(90 * 60)));
+        assert_eq!(parse_budget("90m"), Some(Duration::from_secs(90 * 60)));
+        assert_eq!(parse_budget("2h"), Some(Duration::from_secs(7200)));
+        assert_eq!(parse_budget("1h30m"), Some(Duration::from_secs(5400)));
+        for bad in ["", "0", "0m", "1x", "h", "30m5"] {
+            assert_eq!(parse_budget(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn options_come_off_the_arguments() {
+        let raw = ["prove", "pkg", "--jobs", "5", "--budget", "45m", "--only", "a,m::b"].map(String::from).to_vec();
+        let (args, o) = parse_options(raw).unwrap();
+        assert_eq!(args, vec!["prove", "pkg"]);
+        assert_eq!((o.jobs, o.budget, o.only), (5, Some(Duration::from_secs(2700)), vec!["a".to_string(), "m::b".to_string()]));
+        assert!(parse_options(vec!["--jobs".into(), "0".into()]).is_err());
+    }
 }

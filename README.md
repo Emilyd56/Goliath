@@ -100,6 +100,16 @@ random ones. Random calls give variety, which breaks coincidences; hand-written 
 random calls rarely get to, including the failures `#[expected_failure]` tests are written to hit. On one real
 package, adding its 120 tests took Daikon from 43 functions observed to 120, and from 10 with recorded aborts to 49.
 
+Long runs stay bounded:
+
+- Each function is its own prover job, `--jobs <n>` at once (default 3; each holds a prover and Z3, about 1 GB). A
+  function that checks out is settled even when another in the same round doesn't, and the slowest one no longer
+  holds up the rest.
+- A function that runs out of prover time is halved once; after a second timeout it is checked one condition at a
+  time, and one that times out on a single condition is reported as too costly instead of retried.
+- `--budget 90m` (or `2h`, `1h30m`) starts no new prover round after that long. REPORT.md is rewritten after every
+  round, so stopping early, by budget or by hand, keeps everything proven so far.
+
 ## Setup (Linux or WSL)
 
 - Rust, and the `sui` CLI (tested with 1.64 and 1.83; set `SUI_BIN` to pick one).

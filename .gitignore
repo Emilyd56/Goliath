@@ -25,3 +25,4 @@ traces/
 sui-prover.log.*
 *.inv.gz
 **/goliath_specs/package/
+**/goliath_specs/jobs/

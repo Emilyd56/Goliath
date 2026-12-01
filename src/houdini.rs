@@ -9,12 +9,18 @@
 //! false. An `asserts` that is too strict (false for some call that succeeds) is refuted on its own line and dropped.
 //! A function that can abort in a way no candidate covers gets "code should not abort" pointing into the package's
 //! source; that function goes back to `ignore_abort` and the report names the uncovered abort.
+//!
+//! Every round runs one prover job per function, several at once: functions are independent, so one that checks out
+//! is settled even when another in the same round doesn't, and the slowest function no longer holds up the rest.
 
 use crate::harness::Package;
 use crate::spec::{package_files, Candidate, Kind, SpecSet};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
 /// How a candidate ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +36,8 @@ pub enum Verdict {
     Redundant,
     /// The prover ran out of time on it even when checked alone: unknown, not refuted.
     TimedOut,
+    /// Not checked yet: the run is still going, or its time budget ran out first.
+    Pending,
 }
 
 /// What phase 2 concluded about a function's aborts.
@@ -46,6 +54,8 @@ pub struct Outcome {
     pub verdicts: Vec<(Candidate, Verdict)>,
     /// By (module, function).
     pub aborts: BTreeMap<(String, String), Aborts>,
+    /// The time budget ran out before every phase finished.
+    pub stopped_early: bool,
 }
 
 /// Candidate ids the prover output blames: each `error:` block points at a spec line, and that line's
@@ -219,26 +229,167 @@ fn write_files(specs_dir: &Path, files: &[(String, String)]) -> Result<(), Strin
     Ok(())
 }
 
-/// Runs both phases, writing the spec package to `specs_dir` (its dependency on the package is `package_path`).
-/// `prove` runs the prover on a directory and returns (succeeded, output).
+type Fn = (String, String);
+
+fn fn_of(c: &Candidate) -> Fn {
+    (c.module.clone(), c.function.clone())
+}
+
+/// How a run uses the machine and the clock.
+pub struct Settings {
+    /// Prover jobs at once. Each function is its own job, so the slowest function no longer holds up the others.
+    pub jobs: usize,
+    /// No new round starts after this; the run then reports what it has.
+    pub deadline: Option<Instant>,
+}
+
+/// What one round found, over all its per-function jobs.
+#[derive(Default)]
+struct Round {
+    /// Per function: whether its job checked out with nothing blamed, timed out or uncovered.
+    fn_ok: BTreeMap<Fn, bool>,
+    blamed: Vec<(usize, bool, String)>,
+    timeouts: Vec<Fn>,
+    uncovered: Vec<(Fn, String)>,
+    /// Jobs that failed without pointing at anything, with the prover's first error line.
+    failed: Vec<(Fn, String)>,
+    ghosts_added: bool,
+}
+
+type Prove<'a> = &'a (dyn std::ops::Fn(&Path) -> Result<(bool, String), String> + Sync);
+
+struct Ctx<'a> {
+    pkg: &'a Package,
+    set: &'a SpecSet,
+    specs_dir: &'a Path,
+    package_path: &'a str,
+    prove: Prove<'a>,
+    jobs: usize,
+}
+
+/// Writes one spec package per function under `jobs/`, runs the prover on them in parallel, and reads each output
+/// against its own files (line numbers only mean something within one job).
+fn prove_round(
+    ctx: &Ctx,
+    keep: &dyn std::ops::Fn(&Candidate) -> bool,
+    checks: &dyn std::ops::Fn(&str, &str) -> bool,
+    ghosts: &mut BTreeMap<String, Vec<String>>,
+    log: &mut dyn FnMut(&str),
+) -> Result<Round, String> {
+    let fns: BTreeSet<Fn> = ctx.set.candidates.iter().filter(|c| keep(c)).map(fn_of).collect();
+    let mut work = Vec::new();
+    for f in &fns {
+        let keep_f = |c: &Candidate| c.module == f.0 && c.function == f.1 && keep(c);
+        let checks_f = |m: &str, g: &str| m == f.0 && g == f.1 && checks(m, g);
+        let files = package_files(ctx.pkg, &format!("../../{}", ctx.package_path), ctx.set, &keep_f, &checks_f, &|_, g| ghosts.get(g).cloned().unwrap_or_default());
+        if files.len() <= 1 {
+            continue; // nothing to check for it
+        }
+        let dir = ctx.specs_dir.join("jobs").join(format!("{}__{}", f.0, f.1));
+        write_files(&dir, &files)?;
+        work.push((f.clone(), dir, files));
+    }
+    let dirs: Vec<PathBuf> = work.iter().map(|w| w.1.clone()).collect();
+    let results = run_jobs(&dirs, ctx.prove, ctx.jobs);
+    let mut r = Round::default();
+    for ((f, _, files), result) in work.into_iter().zip(results) {
+        let (ok, output) = result?;
+        if learn_ghosts(ghosts, &output, &files, log) {
+            r.ghosts_added = true;
+            continue;
+        }
+        let (b, t, u) = (blamed(&output, &files), timed_out(&output, &files), uncovered_aborts(&output));
+        let attributed = !(b.is_empty() && t.is_empty() && u.is_empty());
+        if !ok && !attributed {
+            r.failed.push((f.clone(), first_error(&output)));
+        }
+        r.fn_ok.insert(f, ok && !attributed);
+        r.blamed.extend(b);
+        r.timeouts.extend(t);
+        r.uncovered.extend(u);
+    }
+    Ok(r)
+}
+
+/// Runs the prover on each directory, at most `jobs` at once; results in the same order.
+fn run_jobs(dirs: &[PathBuf], prove: Prove, jobs: usize) -> Vec<Result<(bool, String), String>> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<Result<(bool, String), String>>>> = dirs.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..jobs.clamp(1, dirs.len().max(1)) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= dirs.len() {
+                    break;
+                }
+                let result = prove(&dirs[i]);
+                *results[i].lock().unwrap() = Some(result);
+            });
+        }
+    });
+    results.into_iter().map(|m| m.into_inner().unwrap().unwrap_or_else(|| Err("a prover job didn't run".into()))).collect()
+}
+
+fn first_error(output: &str) -> String {
+    let clean = strip_ansi(output);
+    clean.lines().find(|l| l.starts_with("error")).or_else(|| clean.lines().last()).unwrap_or("no output").trim().to_string()
+}
+
+/// The verdicts so far, as an outcome: undecided postconditions are Pending, undecided abort conditions Unchecked.
+fn snapshot(set: &SpecSet, verdicts: &BTreeMap<usize, Verdict>, aborts: &BTreeMap<Fn, Aborts>, stopped_early: bool) -> Outcome {
+    let verdicts = set
+        .candidates
+        .iter()
+        .map(|c| (c.clone(), verdicts.get(&c.id).cloned().unwrap_or(if c.kind == Kind::Asserts { Verdict::Unchecked } else { Verdict::Pending })))
+        .collect();
+    Outcome { verdicts, aborts: aborts.clone(), stopped_early }
+}
+
+/// Runs all three phases, writing the final spec package to `specs_dir` (its dependency on the package is
+/// `package_path`, relative to `specs_dir`); each round's per-function packages go under `specs_dir/jobs`.
+/// `prove` runs the prover on a directory and returns (succeeded, output). `checkpoint` gets the verdicts after every
+/// round, so stopping a run early keeps what it proved.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     pkg: &Package,
     set: &SpecSet,
     specs_dir: &Path,
     package_path: &str,
-    prove: &mut dyn FnMut(&Path) -> Result<(bool, String), String>,
+    prove: Prove,
+    settings: &Settings,
     log: &mut dyn FnMut(&str),
+    checkpoint: &mut dyn FnMut(&Outcome),
 ) -> Result<Outcome, String> {
+    let ctx = Ctx { pkg, set, specs_dir, package_path, prove, jobs: settings.jobs };
+    let out_of_time = || settings.deadline.map_or(false, |d| Instant::now() >= d);
+    let mut stopped = false;
     let mut verdicts: BTreeMap<usize, Verdict> = BTreeMap::new();
+    let mut aborts: BTreeMap<Fn, Aborts> = BTreeMap::new();
     let mut round = 0;
     // Ghost declarations the prover asked for, by spec function; a round that adds any is rerun before judging.
     let mut ghosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let _ = std::fs::remove_dir_all(specs_dir.join("jobs"));
 
-    // Phase 1: postconditions. A spec the prover runs out of time on has half its candidates set aside for a later
-    // pass: each `ensures` stands on its own, so checking them in smaller batches proves the same thing.
+    // Phase 1: postconditions. Each `ensures` stands on its own, so a function that runs out of time has half its
+    // candidates set aside for a later batch. After two timeouts a function is checked one candidate per round, and
+    // one that times out on a single candidate is too costly: all its postconditions are left unknown. (Halving again
+    // every time a set-aside batch came back cost a real package most of a day.)
     let mut deferred: BTreeSet<usize> = BTreeSet::new();
+    let mut strikes: BTreeMap<Fn, u32> = BTreeMap::new();
+    let mut single: BTreeSet<Fn> = BTreeSet::new();
     loop {
-        let alive: BTreeSet<usize> = set.candidates.iter().filter(|c| c.kind == Kind::Ensures && !verdicts.contains_key(&c.id) && !deferred.contains(&c.id)).map(|c| c.id).collect();
+        let mut alive: BTreeSet<usize> = BTreeSet::new();
+        let mut one_each: BTreeSet<Fn> = BTreeSet::new();
+        for c in set.candidates.iter().filter(|c| c.kind == Kind::Ensures && !verdicts.contains_key(&c.id)) {
+            let f = fn_of(c);
+            if single.contains(&f) {
+                if one_each.insert(f) {
+                    alive.insert(c.id);
+                }
+            } else if !deferred.contains(&c.id) {
+                alive.insert(c.id);
+            }
+        }
         if alive.is_empty() {
             if deferred.is_empty() {
                 break;
@@ -247,138 +398,140 @@ pub fn run(
             deferred.clear();
             continue;
         }
+        if out_of_time() {
+            stopped = true;
+            break;
+        }
         round += 1;
-        let files = package_files(pkg, package_path, set, &|c| alive.contains(&c.id), &|_, _| false, &|_, f| ghosts.get(f).cloned().unwrap_or_default());
-        write_files(specs_dir, &files)?;
-        let (ok, output) = prove(specs_dir)?;
-        if learn_ghosts(&mut ghosts, &output, &files, log) {
+        let r = prove_round(&ctx, &|c| alive.contains(&c.id), &|_, _| false, &mut ghosts, log)?;
+        if r.ghosts_added {
             continue;
         }
-        let blamed = blamed(&output, &files);
-        let timeouts = timed_out(&output, &files);
         log(&format!(
-            "round {round} (postconditions): {} candidates, {} blamed, {} specs timed out",
+            "round {round} (postconditions): {} candidates in {} functions, {} blamed, {} timed out, {} functions all proven",
             alive.len(),
-            blamed.iter().map(|b| b.0).collect::<BTreeSet<_>>().len(),
-            timeouts.len()
+            r.fn_ok.len(),
+            r.blamed.iter().map(|b| b.0).collect::<BTreeSet<_>>().len(),
+            r.timeouts.len(),
+            r.fn_ok.values().filter(|ok| **ok).count()
         ));
-        if ok && blamed.is_empty() && timeouts.is_empty() {
-            for id in alive {
-                verdicts.insert(id, Verdict::Proven);
-            }
-            continue; // a deferred batch may remain
-        }
-        if blamed.is_empty() && timeouts.is_empty() {
-            return Err(format!("round {round}: the prover failed without pointing at a candidate:\n{}", tail(&output, 40)));
-        }
-        for (id, refuted, message) in blamed {
+        for (id, refuted, message) in r.blamed {
             verdicts.entry(id).or_insert(if refuted { Verdict::Refuted(round) } else { Verdict::DidNotCompile(round, message) });
         }
-        for f in timeouts {
-            let in_f = |c: &Candidate| c.kind == Kind::Ensures && (c.module.clone(), c.function.clone()) == f;
+        for c in set.candidates.iter().filter(|c| alive.contains(&c.id)) {
+            if r.fn_ok.get(&fn_of(c)) == Some(&true) {
+                verdicts.entry(c.id).or_insert(Verdict::Proven);
+            }
+        }
+        for (f, message) in r.failed {
+            log(&format!("{}::{}: the prover failed without naming a line ({message}); its candidates this round are dropped", f.0, f.1));
+            for c in set.candidates.iter().filter(|c| alive.contains(&c.id) && fn_of(c) == f) {
+                verdicts.entry(c.id).or_insert(Verdict::DidNotCompile(round, format!("the prover failed: {message}")));
+            }
+        }
+        for f in r.timeouts {
+            let in_f = |c: &Candidate| c.kind == Kind::Ensures && fn_of(c) == f;
             let mine: Vec<usize> = set.candidates.iter().filter(|c| alive.contains(&c.id) && !verdicts.contains_key(&c.id) && in_f(c)).map(|c| c.id).collect();
-            if mine.len() == 1 {
-                // A spec with one condition still timing out means the function itself is too costly for the prover:
-                // its other candidates, set aside or not, would time out the same way.
+            if mine.len() <= 1 {
                 let rest: Vec<usize> = set.candidates.iter().filter(|c| in_f(c) && !verdicts.contains_key(&c.id)).map(|c| c.id).collect();
                 for id in rest {
                     verdicts.insert(id, Verdict::TimedOut);
                     deferred.remove(&id);
                 }
                 log(&format!("{}::{} times out even with one condition: its postconditions are left unknown", f.0, f.1));
+                continue;
+            }
+            let s = strikes.entry(f.clone()).or_insert(0);
+            *s += 1;
+            if *s >= 2 {
+                log(&format!("{}::{} timed out twice: checking its postconditions one at a time", f.0, f.1));
+                for c in set.candidates.iter().filter(|c| in_f(c)) {
+                    deferred.remove(&c.id);
+                }
+                single.insert(f);
             } else {
                 deferred.extend(mine.iter().skip(mine.len() / 2));
             }
         }
+        checkpoint(&snapshot(set, &verdicts, &aborts, false));
     }
 
     // Phase 2: abort conditions, on top of the proven postconditions.
     let proven: BTreeSet<usize> = verdicts.iter().filter(|(_, v)| **v == Verdict::Proven).map(|(id, _)| *id).collect();
-    let mut checked: BTreeSet<(String, String)> = set.candidates.iter().filter(|c| proven.contains(&c.id) || c.kind == Kind::Asserts).map(|c| (c.module.clone(), c.function.clone())).collect();
-    let mut aborts: BTreeMap<(String, String), Aborts> = BTreeMap::new();
-    loop {
-        let alive: BTreeSet<usize> = set
-            .candidates
-            .iter()
-            .filter(|c| c.kind == Kind::Asserts && !verdicts.contains_key(&c.id) && checked.contains(&(c.module.clone(), c.function.clone())))
-            .map(|c| c.id)
-            .collect();
-        if checked.is_empty() {
+    let mut checked: BTreeSet<Fn> = set.candidates.iter().filter(|c| proven.contains(&c.id) || c.kind == Kind::Asserts).map(fn_of).collect();
+    while !stopped && !checked.is_empty() {
+        if out_of_time() {
+            stopped = true;
             break;
         }
+        let alive: BTreeSet<usize> = set.candidates.iter().filter(|c| c.kind == Kind::Asserts && !verdicts.contains_key(&c.id) && checked.contains(&fn_of(c))).map(|c| c.id).collect();
         round += 1;
         let keep = |c: &Candidate| proven.contains(&c.id) || alive.contains(&c.id);
         let is_checked = |m: &str, f: &str| checked.contains(&(m.to_string(), f.to_string()));
-        let files = package_files(pkg, package_path, set, &keep, &is_checked, &|_, f| ghosts.get(f).cloned().unwrap_or_default());
-        write_files(specs_dir, &files)?;
-        let (ok, output) = prove(specs_dir)?;
-        if learn_ghosts(&mut ghosts, &output, &files, log) {
+        let r = prove_round(&ctx, &keep, &is_checked, &mut ghosts, log)?;
+        if r.ghosts_added {
             continue;
         }
-        let blamed = blamed(&output, &files);
-        let mut uncovered = uncovered_aborts(&output);
+        // A function with nothing left to write a spec for can't be checked.
+        checked.retain(|f| r.fn_ok.contains_key(f));
+        let mut uncovered = r.uncovered;
         // Abort conditions are checked as a complete set, so a timeout can't be split: that function keeps ignore_abort.
-        for f in timed_out(&output, &files) {
+        for f in r.timeouts {
             if !uncovered.iter().any(|(g, _)| *g == f) {
                 uncovered.push((f, "(the prover ran out of time checking its abort conditions)".to_string()));
             }
         }
-        log(&format!("round {round} (abort conditions): {} candidates, {} blamed, {} functions with an uncovered abort", alive.len(), blamed.len(), uncovered.len()));
-        if ok && blamed.is_empty() && uncovered.is_empty() {
-            for id in alive {
-                verdicts.insert(id, Verdict::Proven);
-            }
-            for f in checked {
-                aborts.entry(f).or_insert(Aborts::Described);
-            }
-            break;
+        for (f, message) in r.failed {
+            uncovered.push((f, format!("(the prover failed: {message})")));
         }
-        if blamed.is_empty() && uncovered.is_empty() {
-            return Err(format!("round {round}: the prover failed without pointing at a candidate:\n{}", tail(&output, 40)));
-        }
-        for (id, refuted, message) in blamed {
+        log(&format!("round {round} (abort conditions): {} candidates, {} blamed, {} functions with an uncovered abort", alive.len(), r.blamed.len(), uncovered.len()));
+        for (id, refuted, message) in r.blamed {
             verdicts.entry(id).or_insert(if refuted { Verdict::Refuted(round) } else { Verdict::DidNotCompile(round, message) });
+        }
+        for (f, ok) in &r.fn_ok {
+            if *ok && checked.remove(f) {
+                for c in set.candidates.iter().filter(|c| alive.contains(&c.id) && fn_of(c) == *f) {
+                    verdicts.entry(c.id).or_insert(Verdict::Proven);
+                }
+                aborts.insert(f.clone(), Aborts::Described);
+            }
         }
         for (f, loc) in uncovered {
             if checked.remove(&f) {
                 aborts.insert(f, Aborts::Uncovered(loc));
             }
         }
+        checkpoint(&snapshot(set, &verdicts, &aborts, false));
     }
 
     // Phase 3: drop abort conditions implied by the others, so each function ends with a short exact description.
     // Removing an `asserts` can't make another one wrong; it can only leave that function's aborts uncovered, so a
-    // removal stands exactly when the function still checks out. Functions are independent, so every round tries one
-    // removal in each function at once: the rounds needed are set by the function with the most conditions, not by
-    // the package. A first round tries dropping each function's sum-based conditions together.
-    type Fn = (String, String);
+    // removal stands exactly when the function still checks out. Every round tries one removal in each function, as
+    // its own job; a first round tries dropping each function's sum-based conditions together.
     let described: BTreeSet<Fn> = aborts.iter().filter(|(_, a)| **a == Aborts::Described).map(|(f, _)| f.clone()).collect();
     let is_proven = |verdicts: &BTreeMap<usize, Verdict>, id: usize| verdicts.get(&id) == Some(&Verdict::Proven);
     let mut queues: BTreeMap<Fn, Vec<&Candidate>> = BTreeMap::new();
     for c in set.candidates.iter().filter(|c| c.kind == Kind::Asserts && is_proven(&verdicts, c.id)) {
-        let f = (c.module.clone(), c.function.clone());
-        if described.contains(&f) {
-            queues.entry(f).or_default().push(c);
+        if described.contains(&fn_of(c)) {
+            queues.entry(fn_of(c)).or_default().push(c);
         }
     }
     for q in queues.values_mut() {
         q.sort_by_key(|c| (!c.daikon.contains("sum("), std::cmp::Reverse(c.daikon.len())));
     }
     let mut bulk = true;
-    loop {
+    while !stopped {
+        if out_of_time() {
+            stopped = true;
+            break;
+        }
         // This round's removals: per function, its sum-based conditions (first round) or its next one, never all of them.
         let mut removals: BTreeMap<Fn, Vec<usize>> = BTreeMap::new();
         for (f, q) in queues.iter_mut() {
-            let remaining = set.candidates.iter().filter(|c| c.kind == Kind::Asserts && (c.module.clone(), c.function.clone()) == *f && is_proven(&verdicts, c.id)).count();
-            let pick: Vec<usize> = if bulk {
-                q.iter().filter(|c| c.daikon.contains("sum(")).map(|c| c.id).collect()
-            } else {
-                q.first().map(|c| vec![c.id]).unwrap_or_default()
-            };
-            if !bulk {
-                if !q.is_empty() {
-                    q.remove(0);
-                }
+            let remaining = set.candidates.iter().filter(|c| c.kind == Kind::Asserts && fn_of(c) == *f && is_proven(&verdicts, c.id)).count();
+            let pick: Vec<usize> = if bulk { q.iter().filter(|c| c.daikon.contains("sum(")).map(|c| c.id).collect() } else { q.first().map(|c| vec![c.id]).unwrap_or_default() };
+            if !bulk && !q.is_empty() {
+                q.remove(0);
             }
             if !pick.is_empty() && pick.len() < remaining {
                 removals.insert(f.clone(), pick);
@@ -392,26 +545,20 @@ pub fn run(
             break;
         }
         let removed: BTreeSet<usize> = removals.values().flatten().copied().collect();
-        let keep = |k: &Candidate| !removed.contains(&k.id) && is_proven(&verdicts, k.id);
-        let is_checked = |m: &str, f: &str| described.contains(&(m.to_string(), f.to_string()));
-        let (ok, output, files) = loop {
+        // Only the functions with a removal this round are checked again.
+        let keep = |k: &Candidate| removals.contains_key(&fn_of(k)) && !removed.contains(&k.id) && is_proven(&verdicts, k.id);
+        let is_checked = |m: &str, f: &str| removals.contains_key(&(m.to_string(), f.to_string()));
+        let r = loop {
             round += 1;
-            let files = package_files(pkg, package_path, set, &keep, &is_checked, &|_, f| ghosts.get(f).cloned().unwrap_or_default());
-            write_files(specs_dir, &files)?;
-            let (ok, output) = prove(specs_dir)?;
-            if !learn_ghosts(&mut ghosts, &output, &files, log) {
-                break (ok, output, files);
+            let r = prove_round(&ctx, &keep, &is_checked, &mut ghosts, log)?;
+            if !r.ghosts_added {
+                break r;
             }
         };
-        let blamed_ids: BTreeSet<usize> = blamed(&output, &files).into_iter().map(|b| b.0).collect();
-        // A timeout proves nothing, so it counts as "needed".
-        let uncovered: BTreeSet<Fn> = uncovered_aborts(&output).into_iter().map(|(f, _)| f).chain(timed_out(&output, &files)).collect();
-        // A failure that names no function can't be attributed: then nothing is removed this round.
-        let unattributed = !ok && blamed_ids.is_empty() && uncovered.is_empty();
         let (mut implied, mut needed) = (0, 0);
         for (f, ids) in &removals {
-            let fn_blamed = set.candidates.iter().any(|c| blamed_ids.contains(&c.id) && (c.module.clone(), c.function.clone()) == *f);
-            if !unattributed && !fn_blamed && !uncovered.contains(f) {
+            // A timeout, a blamed line or an uncovered abort all leave the function's job not ok: the removal is undone.
+            if r.fn_ok.get(f) == Some(&true) {
                 for id in ids {
                     verdicts.insert(*id, Verdict::Redundant);
                     implied += 1;
@@ -424,18 +571,17 @@ pub fn run(
             }
         }
         log(&format!("round {round} (minimizing{}): {implied} implied by the others, {needed} needed", if was_bulk { ", sums together" } else { "" }));
+        checkpoint(&snapshot(set, &verdicts, &aborts, false));
     }
-    // Leave the spec package as the final, minimal set.
+    if stopped {
+        log("time budget reached: no new rounds; reporting what was proven");
+    }
+    // Leave the spec package as the final, minimal set of what was proven.
     let keep = |k: &Candidate| verdicts.get(&k.id) == Some(&Verdict::Proven);
     let is_checked = |m: &str, f: &str| described.contains(&(m.to_string(), f.to_string()));
     write_files(specs_dir, &package_files(pkg, package_path, set, &keep, &is_checked, &|_, f| ghosts.get(f).cloned().unwrap_or_default()))?;
-
-    let verdicts = set
-        .candidates
-        .iter()
-        .map(|c| (c.clone(), verdicts.get(&c.id).cloned().unwrap_or(if c.kind == Kind::Asserts { Verdict::Unchecked } else { Verdict::Proven })))
-        .collect();
-    Ok(Outcome { verdicts, aborts })
+    let _ = std::fs::remove_dir_all(specs_dir.join("jobs"));
+    Ok(snapshot(set, &verdicts, &aborts, stopped))
 }
 
 /// Adds the ghost declarations a run asked for; true when there were new ones (the round should be rerun).
@@ -452,10 +598,6 @@ fn learn_ghosts(ghosts: &mut BTreeMap<String, Vec<String>>, output: &str, files:
     added
 }
 
-fn tail(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
-}
 
 /// Runs `sui-prover` in `dir`. Boogie and Z3 come from `BOOGIE_EXE`/`Z3_EXE` when set, else from the locations the
 /// README's setup uses (`~/tools/boogie-asym`, `~/bin/z3`).
@@ -535,5 +677,52 @@ mod tests {
         let out = "error: code should not abort\n   ┌─ /root/goliath/examples/toy_vault/sources/vault.move:28:5\n   │\n28 │     assert!(amount <= v.balance, EInsufficient);\n❌ vault_specs::withdraw_spec_Check (1.2s)\n✅ vault_specs::withdraw_spec_Assume\n";
         assert_eq!(uncovered_aborts(out), vec![(("vault".to_string(), "withdraw".to_string()), "/root/goliath/examples/toy_vault/sources/vault.move:28".to_string())]);
         assert!(uncovered_aborts(OUTPUT).is_empty());
+    }
+
+    /// A fake prover: the `slow` spec always runs out of time, everything else is proven.
+    fn fake_run(deadline: Option<Instant>) -> (Outcome, usize, Vec<String>) {
+        use crate::harness::Function;
+        let f = |name: &str| Function { module: "m".into(), name: name.into(), type_params: String::new(), params: vec![("x".into(), "u64".into())], returns: String::new() };
+        let pkg = Package { name: "p".into(), structs: Default::default(), uses: Default::default(), functions: vec![f("fast"), f("slow")] };
+        let mut set = SpecSet::default();
+        for id in 0..16 {
+            let function = if id < 8 { "fast" } else { "slow" };
+            set.candidates.push(Candidate { id, kind: Kind::Ensures, module: "m".into(), function: function.into(), daikon: format!("x >= {id}"), expr: format!("x >= {id}") });
+        }
+        let dir = std::env::temp_dir().join(format!("goliath_fake_{}_{}", std::process::id(), deadline.is_some()));
+        let slow_calls = AtomicUsize::new(0);
+        let prove = |d: &Path| -> Result<(bool, String), String> {
+            let src = std::fs::read_to_string(d.join("sources/m_specs.move")).unwrap_or_default();
+            match src.lines().position(|l| l.starts_with("fun slow_spec")) {
+                Some(i) => {
+                    slow_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok((false, format!("error: verification out of resources/timeout (global timeout set to 1s)\n    ┌─ ./sources/m_specs.move:{}:1\n", i + 1)))
+                }
+                None => Ok((true, String::new())),
+            }
+        };
+        let mut log = Vec::new();
+        let out = run(&pkg, &set, &dir, "package", &prove, &Settings { jobs: 2, deadline }, &mut |m| log.push(m.to_string()), &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (out, slow_calls.into_inner(), log)
+    }
+
+    #[test]
+    fn a_function_that_keeps_timing_out_is_given_up_without_holding_up_the_others() {
+        let (out, slow_calls, log) = fake_run(None);
+        let of = |f: &str| out.verdicts.iter().filter(|(c, _)| c.function == f).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        assert!(of("fast").iter().all(|v| *v == Verdict::Proven), "{log:?}");
+        assert!(of("slow").iter().all(|v| *v == Verdict::TimedOut), "{log:?}");
+        // 8 candidates: halved once, then one at a time, then given up — not halved again and again.
+        assert_eq!(slow_calls, 3, "{log:?}");
+        assert!(!out.stopped_early);
+    }
+
+    #[test]
+    fn a_spent_budget_starts_no_round_and_leaves_postconditions_pending() {
+        let (out, slow_calls, _) = fake_run(Some(Instant::now()));
+        assert_eq!(slow_calls, 0);
+        assert!(out.stopped_early);
+        assert!(out.verdicts.iter().all(|(_, v)| *v == Verdict::Pending));
     }
 }

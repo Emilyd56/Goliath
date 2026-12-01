@@ -105,10 +105,14 @@ Long runs stay bounded:
 - Each function is its own prover job, `--jobs <n>` at once (default 3; each holds a prover and Z3, about 1 GB). A
   function that checks out is settled even when another in the same round doesn't, and the slowest one no longer
   holds up the rest.
-- A function that runs out of prover time is halved once; after a second timeout it is checked one condition at a
-  time, and one that times out on a single condition is reported as too costly instead of retried.
+- A function that runs out of prover time is halved once; after a second timeout its conditions are checked alone,
+  each as its own job (as many at once as `--jobs`), and one that times out on a single condition is reported as too
+  costly instead of retried.
 - `--budget 90m` (or `2h`, `1h30m`) starts no new prover round after that long. REPORT.md is rewritten after every
   round, so stopping early, by budget or by hand, keeps everything proven so far.
+- `--resume` picks up where the last run's REPORT.md left off: proven and refuted candidates, functions given up as
+  too costly, and aborts already described or found uncovered are carried over, so the next run spends its budget on
+  the rest. Rerunning a finished toy_vault with `--resume` makes no prover calls and writes the same report.
 
 ## Setup (Linux or WSL)
 

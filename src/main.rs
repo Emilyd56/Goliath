@@ -21,6 +21,8 @@
 //!     --timeout <seconds>     prover time limit per call (default 120, or GOLIATH_TIMEOUT)
 //!     --budget <90m|2h|...>   start no new prover round after this long; the report keeps what was proven
 //!     --jobs <n>              prover jobs at once, one per function (default 3; each takes about 1 GB)
+//!     --resume                carry over what the last goliath_specs/REPORT.md settled (proven, refuted, too
+//!                             costly, aborts described or uncovered) and check only the rest
 //!
 //!   Option for fuzz and run:
 //!     --with-tests            also trace the package's own unit tests and learn from those runs too: tests reach
@@ -36,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>\n\noptions for run and prove: --only <fn>[,<fn>...]  --timeout <seconds>  --budget <90m|2h>  --jobs <n>\noption for run and fuzz: --with-tests";
+const USAGE: &str = "usage: goliath run <package-dir> [rounds] [iterations]\n       goliath fuzz <package-dir> [rounds] [iterations]\n       goliath trace <package-dir> [out.dtrace]\n       goliath prove <package-dir>\n\noptions for run and prove: --only <fn>[,<fn>...]  --timeout <seconds>  --budget <90m|2h>  --jobs <n>  --resume\noption for run and fuzz: --with-tests";
 
 fn main() -> ExitCode {
     let (args, opts) = match parse_options(std::env::args().skip(1).collect()) {
@@ -70,6 +72,8 @@ struct Options {
     /// Prover jobs at once (default 3: each job holds a prover and Z3, about 1 GB).
     jobs: usize,
     budget: Option<Duration>,
+    /// Carry over what the last REPORT.md settled instead of proving it again.
+    resume: bool,
 }
 
 /// "90m", "2h", "1h30m", or plain minutes.
@@ -95,7 +99,7 @@ fn parse_budget(s: &str) -> Option<Duration> {
 /// Splits the options off the arguments. `--timeout` reaches the prover through GOLIATH_TIMEOUT.
 fn parse_options(raw: Vec<String>) -> Result<(Vec<String>, Options), String> {
     let mut args = Vec::new();
-    let mut opts = Options { only: Vec::new(), with_tests: false, jobs: 3, budget: None };
+    let mut opts = Options { only: Vec::new(), with_tests: false, jobs: 3, budget: None, resume: false };
     let mut it = raw.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -108,6 +112,7 @@ fn parse_options(raw: Vec<String>) -> Result<(Vec<String>, Options), String> {
                 std::env::set_var("GOLIATH_TIMEOUT", t);
             }
             "--with-tests" => opts.with_tests = true,
+            "--resume" => opts.resume = true,
             "--jobs" => {
                 opts.jobs = it.next().and_then(|j| j.parse::<usize>().ok()).filter(|j| *j > 0).ok_or("--jobs needs a number")?;
             }
@@ -172,13 +177,30 @@ fn prove(dir: &Path, opts: &Options) -> Result<(), String> {
     eprintln!("goliath: {n_ensures} candidate postconditions, {} candidate abort conditions ({} left out: see the report)", set.candidates.len() - n_ensures, set.skipped.len());
     let specs_dir = dir.join("goliath_specs");
     shadow_package(dir, &specs_dir.join("package"))?;
-    let settings = houdini::Settings { jobs: opts.jobs, deadline: opts.budget.map(|b| Instant::now() + b) };
+    let report_path = specs_dir.join("REPORT.md");
+    let mut settings = houdini::Settings { jobs: opts.jobs, deadline: opts.budget.map(|b| Instant::now() + b), ..Default::default() };
+    if opts.resume {
+        match std::fs::read_to_string(&report_path) {
+            Ok(old) => {
+                let (prior, prior_aborts) = read_prior(&old, &set);
+                let decided = |k: Kind| set.candidates.iter().filter(|c| c.kind == k && prior.contains_key(&c.id)).count();
+                eprintln!(
+                    "goliath: resuming from REPORT.md: {} postconditions and {} abort conditions already decided, aborts of {} functions settled",
+                    decided(Kind::Ensures),
+                    decided(Kind::Asserts),
+                    prior_aborts.len()
+                );
+                settings.prior = prior;
+                settings.prior_aborts = prior_aborts;
+            }
+            Err(_) => eprintln!("goliath: --resume: no earlier REPORT.md, starting fresh"),
+        }
+    }
     eprintln!(
         "goliath: {} prover jobs at once{}",
         settings.jobs,
         opts.budget.map(|b| format!(", time budget {} min", b.as_secs() / 60)).unwrap_or_default()
     );
-    let report_path = specs_dir.join("REPORT.md");
     let outcome = houdini::run(&pkg, &set, &specs_dir, "package", &houdini::sui_prover, &settings, &mut |m| eprintln!("goliath: {m}"), &mut |o| {
         let _ = std::fs::write(&report_path, render_report(&package, only, &set, o, false));
     })?;
@@ -192,6 +214,75 @@ fn prove(dir: &Path, opts: &Options) -> Result<(), String> {
     );
     std::fs::write(&report_path, render_report(&package, only, &set, &outcome, true)).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// What an earlier REPORT.md settled, matched to this run's candidates by function, kind and Daikon text (ids can
+/// differ between runs). Carried over: proven and timed-out postconditions, refuted candidates of either kind, and
+/// functions whose aborts were described or found uncovered at a source line, with their proven and implied abort
+/// conditions. Not carried: what didn't compile or failed in the prover (Goliath may have been fixed since), and
+/// anything not checked yet.
+fn read_prior(report: &str, set: &spec::SpecSet) -> (std::collections::BTreeMap<usize, Verdict>, std::collections::BTreeMap<(String, String), Aborts>) {
+    use std::collections::BTreeMap;
+    let id_of = |kind: Kind, func: &str, daikon: &str| {
+        let (m, f) = func.split_once("::")?;
+        set.candidates.iter().find(|c| c.kind == kind && c.module == m && c.function == f && c.daikon == daikon).map(|c| c.id)
+    };
+    // `- `m::f` goliath#N...: `daikon`...` → ("m::f", "...", "daikon", rest after the daikon text).
+    fn item(line: &str) -> Option<(&str, &str, &str, &str)> {
+        let rest = line.strip_prefix("- `")?;
+        let (func, rest) = rest.split_once('`')?;
+        let (mid, rest) = rest.split_once(": `")?;
+        let (daikon, tail) = rest.split_once('`')?;
+        Some((func, mid, daikon, tail))
+    }
+    let mut prior = BTreeMap::new();
+    let mut aborts = BTreeMap::new();
+    let mut section = "";
+    for line in report.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            section = h;
+            continue;
+        }
+        if section.starts_with("When each function aborts") {
+            let Some(rest) = line.strip_prefix("- `") else { continue };
+            let Some((func, rest)) = rest.split_once("`: ") else { continue };
+            let Some((m, f)) = func.split_once("::") else { continue };
+            let key = (m.to_string(), f.to_string());
+            if rest.starts_with("proven never to abort") {
+                aborts.insert(key, Aborts::Described);
+            } else if let Some(conds) = rest.strip_prefix("proven to abort exactly when one of these is false: ") {
+                // `d1` (goliath#a), `d2` (goliath#b)
+                for part in conds.split(" (goliath#").filter_map(|p| p.rsplit_once('`').map(|(a, _)| a)) {
+                    if let Some(id) = part.rsplit_once('`').and_then(|(_, d)| id_of(Kind::Asserts, func, d)) {
+                        prior.insert(id, Verdict::Proven);
+                    }
+                }
+                aborts.insert(key, Aborts::Described);
+            } else if let Some(loc) = rest.split_once("It can abort at `").and_then(|(_, r)| r.split_once('`')).map(|(l, _)| l) {
+                // A prover failure may be fixed by now: that function is checked again.
+                if !loc.starts_with("(the prover failed") {
+                    aborts.insert(key, Aborts::Uncovered(loc.to_string()));
+                }
+            }
+            continue;
+        }
+        let Some((func, mid, daikon, tail)) = item(line) else { continue };
+        let found = match section {
+            s if s.starts_with("Proven postconditions") => id_of(Kind::Ensures, func, daikon).map(|id| (id, Verdict::Proven)),
+            s if s.starts_with("Timed out") => id_of(Kind::Ensures, func, daikon).map(|id| (id, Verdict::TimedOut)),
+            s if s.starts_with("Implied by the others") => id_of(Kind::Asserts, func, daikon).map(|id| (id, Verdict::Redundant)),
+            s if s.starts_with("Refuted by the prover") => {
+                let kind = if mid.contains("(abort condition)") { Kind::Asserts } else { Kind::Ensures };
+                let round = tail.trim().strip_prefix("(round ").and_then(|r| r.trim_end_matches(')').parse().ok()).unwrap_or(0);
+                id_of(kind, func, daikon).map(|id| (id, Verdict::Refuted(round)))
+            }
+            _ => None,
+        };
+        if let Some((id, v)) = found {
+            prior.insert(id, v);
+        }
+    }
+    (prior, aborts)
 }
 
 /// REPORT.md for an outcome; `done` is false while the run is still going (the report is rewritten every round).
